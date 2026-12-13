@@ -87,10 +87,22 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     private var activeTransferId: UInt64 = 0
     private var transferHideTimer: Timer?
 
+    private struct RawCursorShape {
+        let width: Int
+        let height: Int
+        let hotX: Int
+        let hotY: Int
+        let premulRgba: Data
+    }
+
     private var toolbarPinned: Bool = false
     private var isMenuOpen: Bool = false
     private var collapseTimer: Timer?
+    private var rawCursorShapes: [UInt32: RawCursorShape] = [:]
     private var cursorCache: [UInt32: NSCursor] = [:]
+    private var currentCursorShapeId: UInt32 = 0
+    private var currentCursorVisible: Bool = true
+    private var lastCursorScaleKey: Int = 0
 
     // Session & display state
     var displays: [RemoteDisplayItem] = []
@@ -644,6 +656,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.virtualDisplayAvailable = virtualDisplayAvailable
         self.micDevice = micDevice
         refreshButtonStates()
+        DispatchQueue.main.async { self.refreshCursorScaleIfNeeded() }
     }
 
     func updateDisplays(_ items: [RemoteDisplayItem]) {
@@ -653,6 +666,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             self.vdCount = virtualCount
         }
         refreshButtonStates()
+        DispatchQueue.main.async { self.refreshCursorScaleIfNeeded() }
     }
 
     func updateDisplaySetupState(vdCount: UInt32, physicalOff: Bool, blockInput: Bool) {
@@ -680,6 +694,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         if mode == 2 { self.isGameMode = true }
         else if mode == 1 { self.isGameMode = false }
         refreshButtonStates()
+        DispatchQueue.main.async { self.refreshCursorScaleIfNeeded() }
     }
 
     func updateTransport(_ via: String, pathLabel: String? = nil, pathShort: String? = nil, relayServer: String? = nil) {
@@ -909,31 +924,153 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 
     // MARK: - Cursor
 
+    /// Premultiply straight-alpha RGBA (`nya.v1.CursorShape`) for AppKit/CoreGraphics
+    /// hardware cursors so semi-transparent anti-aliased edges and `alpha == 0` pixels
+    /// never overflow or produce white halos on Retina / Display P3 panels.
+    private static func premultiplyRgba(_ rgba: Data, pixelCount: Int) -> Data {
+        let byteCount = pixelCount * 4
+        var out = Data(count: byteCount)
+        rgba.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for i in stride(from: 0, to: byteCount, by: 4) {
+                    let a = Int(src[i + 3])
+                    if a == 0 {
+                        dst[i] = 0
+                        dst[i + 1] = 0
+                        dst[i + 2] = 0
+                        dst[i + 3] = 0
+                    } else if a == 255 {
+                        dst[i] = src[i]
+                        dst[i + 1] = src[i + 1]
+                        dst[i + 2] = src[i + 2]
+                        dst[i + 3] = 255
+                    } else {
+                        dst[i] = UInt8((Int(src[i]) * a + 127) / 255)
+                        dst[i + 1] = UInt8((Int(src[i + 1]) * a + 127) / 255)
+                        dst[i + 2] = UInt8((Int(src[i + 2]) * a + 127) / 255)
+                        dst[i + 3] = UInt8(a)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private func currentBackingScaleFactor() -> CGFloat {
+        max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+    }
+
+    /// Remote physical cursor pixel -> local window logical point ratio.
+    /// Windows DXGI `GetFramePointerShape` returns cursor bitmaps in the physical
+    /// display's native pixel coordinate space (`RemoteDisplayItem.width`, e.g. 64x64
+    /// on a 3840x2160 200%-DPI monitor), whereas `NSCursor` expects logical points.
+    private func currentVideoToPointScale() -> CGFloat {
+        let backing = currentBackingScaleFactor()
+        let rect = videoView.videoRectInBounds()
+        let nativeW = displays.first(where: { $0.id == activeDisplayId })?.width
+            ?? displays.first(where: { $0.primary })?.width
+            ?? 0
+        let remoteW = nativeW > 0 ? nativeW : max(stats.width, videoView.videoWidth)
+        guard rect.width > 32, remoteW > 0 else {
+            return 1.0 / backing
+        }
+        return min(1.0, max(0.2, rect.width / CGFloat(remoteW)))
+    }
+
+    private func currentCursorScaleKey() -> Int {
+        let v = Int((currentVideoToPointScale() * 500.0).rounded())
+        let b = Int((currentBackingScaleFactor() * 10.0).rounded())
+        return v * 100 + b
+    }
+
+    private func buildNSCursor(from raw: RawCursorShape) -> NSCursor? {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: raw.width,
+            pixelsHigh: raw.height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: raw.width * 4,
+            bitsPerPixel: 32
+        ), let dst = rep.bitmapData else { return nil }
+        raw.premulRgba.copyBytes(to: dst, count: raw.width * raw.height * 4)
+        let finalRep = rep.retagging(with: .sRGB) ?? rep
+
+        let videoScale = currentVideoToPointScale()
+        let backingCap = 1.0 / currentBackingScaleFactor()
+        var scale = min(videoScale, backingCap)
+        let maxDim = max(raw.width, raw.height)
+        if maxDim >= 24 && CGFloat(maxDim) * scale < 24.0 {
+            scale = min(videoScale, 24.0 / CGFloat(maxDim))
+        }
+        scale = max(0.2, min(1.0, scale))
+
+        let logicalW = max(1.0, (CGFloat(raw.width) * scale).rounded())
+        let logicalH = max(1.0, (CGFloat(raw.height) * scale).rounded())
+        let img = NSImage(size: NSSize(width: logicalW, height: logicalH))
+        img.addRepresentation(finalRep)
+
+        let scaleX = logicalW / CGFloat(raw.width)
+        let scaleY = logicalH / CGFloat(raw.height)
+        let clampedHotX = CGFloat(max(0, min(raw.width - 1, raw.hotX))) * scaleX
+        let clampedHotY = CGFloat(max(0, min(raw.height - 1, raw.hotY))) * scaleY
+        let hot = NSPoint(
+            x: max(0.0, min(logicalW - 0.01, clampedHotX)),
+            y: max(0.0, min(logicalH - 0.01, clampedHotY))
+        )
+        return NSCursor(image: img, hotSpot: hot)
+    }
+
+    private func refreshCursorScaleIfNeeded() {
+        let key = currentCursorScaleKey()
+        guard key != lastCursorScaleKey else { return }
+        lastCursorScaleKey = key
+        guard !rawCursorShapes.isEmpty else { return }
+        cursorCache.removeAll(keepingCapacity: true)
+        for (id, raw) in rawCursorShapes {
+            if let cur = buildNSCursor(from: raw) {
+                cursorCache[id] = cur
+            }
+        }
+        if !relativeMouse, currentCursorVisible, window?.isKeyWindow == true,
+           let cur = cursorCache[currentCursorShapeId] {
+            cur.set()
+        }
+    }
+
     func updateCursorShape(id: UInt32, width: Int, height: Int, hotX: Int, hotY: Int, rgba: Data) {
-        guard width > 0, height > 0, rgba.count >= width * height * 4 else { return }
+        let pixelCount = width * height
+        guard width > 0, height > 0, rgba.count >= pixelCount * 4 else { return }
+        let premul = Self.premultiplyRgba(rgba, pixelCount: pixelCount)
+        let raw = RawCursorShape(width: width, height: height, hotX: hotX, hotY: hotY, premulRgba: premul)
         DispatchQueue.main.async {
-            guard let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: width,
-                pixelsHigh: height,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: width * 4,
-                bitsPerPixel: 32
-            ), let dst = rep.bitmapData else { return }
-            rgba.copyBytes(to: dst, count: width * height * 4)
-            let img = NSImage(size: NSSize(width: width, height: height))
-            img.addRepresentation(rep)
-            let hot = NSPoint(x: max(0, min(width - 1, hotX)), y: max(0, min(height - 1, hotY)))
-            self.cursorCache[id] = NSCursor(image: img, hotSpot: hot)
+            if self.rawCursorShapes.count >= 256 && self.rawCursorShapes[id] == nil {
+                self.rawCursorShapes.removeAll(keepingCapacity: true)
+                self.cursorCache.removeAll(keepingCapacity: true)
+            }
+            self.rawCursorShapes[id] = raw
+            self.lastCursorScaleKey = self.currentCursorScaleKey()
+            if let cur = self.buildNSCursor(from: raw) {
+                self.cursorCache[id] = cur
+                if id == self.currentCursorShapeId,
+                   self.currentCursorVisible,
+                   !self.relativeMouse,
+                   self.window?.isKeyWindow == true {
+                    cur.set()
+                }
+            }
         }
     }
 
     func updateCursorState(shapeId: UInt32, visible: Bool) {
         DispatchQueue.main.async {
+            self.currentCursorShapeId = shapeId
+            self.currentCursorVisible = visible
             guard !self.relativeMouse, self.window?.isKeyWindow == true else { return }
             if !visible {
                 NSCursor.hide()
@@ -1609,6 +1746,13 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     func windowDidResize(_ notification: Notification) {
         let (w, h) = currentBackingPixelSize()
         onWindowBackingSizeChanged?(w, h)
+        refreshCursorScaleIfNeeded()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        let (w, h) = currentBackingPixelSize()
+        onWindowBackingSizeChanged?(w, h)
+        refreshCursorScaleIfNeeded()
     }
 
     func windowDidResignKey(_ notification: Notification) {

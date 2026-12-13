@@ -39,8 +39,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentDisplays: [RemoteDisplayItem] = []
     private var currentVirtualDisplayAvailable: Bool = false
     private var currentMicDevice: String = ""
+    private struct CachedCursorShape {
+        let id: UInt32
+        let width: Int
+        let height: Int
+        let hotX: Int
+        let hotY: Int
+        let rgba: Data
+    }
+
     private var currentSharedFolders: [[String: Any]] = []
     private var currentFolderMountNote: String = ""
+    private var sessionCursorShapes: [UInt32: CachedCursorShape] = [:]
+    private var sessionCursorStates: [UInt32: (shapeId: UInt32, visible: Bool)] = [:]
     private var pendingOpenNewVirtualWindow: Bool = false
     private var virtualResizeTimer: Timer?
     private var clientStatsTimer: Timer?
@@ -595,6 +606,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         displayWindows[slot] = win
         decoders[slot] = dec
+        for (_, cs) in sessionCursorShapes {
+            win.updateCursorShape(id: cs.id, width: cs.width, height: cs.height, hotX: cs.hotX, hotY: cs.hotY, rgba: cs.rgba)
+        }
+        if let st = sessionCursorStates[slot] {
+            win.updateCursorState(shapeId: st.shapeId, visible: st.visible)
+        }
         win.showWindow(nil)
         win.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -757,14 +774,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                let hy = ev["hot_y"] as? Int,
                let b64 = ev["rgba_b64"] as? String,
                let rgba = Data(base64Encoded: b64) {
+                let uid = UInt32(truncatingIfNeeded: id)
+                if sessionCursorShapes.count >= 256 && sessionCursorShapes[uid] == nil {
+                    sessionCursorShapes.removeAll(keepingCapacity: true)
+                }
+                sessionCursorShapes[uid] = CachedCursorShape(id: uid, width: w, height: h, hotX: hx, hotY: hy, rgba: rgba)
                 for (_, win) in displayWindows {
-                    win.updateCursorShape(id: UInt32(id), width: w, height: h, hotX: hx, hotY: hy, rgba: rgba)
+                    win.updateCursorShape(id: uid, width: w, height: h, hotX: hx, hotY: hy, rgba: rgba)
                 }
             }
         case "cursor_state":
             let slot = UInt32(ev["slot"] as? Int ?? 0)
-            let shapeId = UInt32(ev["shape_id"] as? Int ?? 0)
+            let shapeId = UInt32(truncatingIfNeeded: ev["shape_id"] as? Int ?? 0)
             let visible = ev["visible"] as? Bool ?? true
+            sessionCursorStates[slot] = (shapeId, visible)
             displayWindows[slot]?.updateCursorState(shapeId: shapeId, visible: visible)
         case "stream_started":
             let slot = UInt32(ev["slot"] as? Int ?? 0)
@@ -1012,6 +1035,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clientStatsTimer?.invalidate()
         clientStatsTimer = nil
         lastSentVirtualSize = (0, 0)
+        sessionCursorShapes.removeAll()
+        sessionCursorStates.removeAll()
 
         clipboard?.stop(); clipboard = nil
         gamepad?.stop(); gamepad = nil

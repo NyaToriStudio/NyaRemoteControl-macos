@@ -78,8 +78,16 @@ final class CursorCapturer {
             }
         }
 
+        let activeScale: CGFloat = {
+            if let hit = currentSlots.first(where: { $0.logicalBounds.contains(globalPt) }) ?? currentSlots.first,
+               hit.logicalBounds.width > 0 {
+                return max(1.0, min(2.0, CGFloat(hit.pixelWidth) / hit.logicalBounds.width))
+            }
+            return 1.0
+        }()
+
         var shapeId: UInt32 = 1
-        if let cur = cursorObj, let extracted = Self.extractRgbaShape(from: cur) {
+        if let cur = cursorObj, let extracted = Self.extractRgbaShape(from: cur, scale: activeScale) {
             shapeId = extracted.id
             if !sentShapes.contains(shapeId) {
                 sentShapes.insert(shapeId)
@@ -113,15 +121,17 @@ final class CursorCapturer {
         let rgba: Data
     }
 
-    private static func extractRgbaShape(from cursor: NSCursor) -> ExtractedShape? {
+    private static func extractRgbaShape(from cursor: NSCursor, scale: CGFloat) -> ExtractedShape? {
         let img = cursor.image
         let logicalSize = img.size
         guard logicalSize.width >= 1, logicalSize.height >= 1 else { return nil }
-        let w = min(128, max(1, Int(logicalSize.width.rounded())))
-        let h = min(128, max(1, Int(logicalSize.height.rounded())))
+        let w = min(128, max(1, Int((logicalSize.width * scale).rounded())))
+        let h = min(128, max(1, Int((logicalSize.height * scale).rounded())))
+        let scaleX = CGFloat(w) / logicalSize.width
+        let scaleY = CGFloat(h) / logicalSize.height
         let hot = cursor.hotSpot
-        let hotX = Int16(clamping: Int(hot.x.rounded()))
-        let hotY = Int16(clamping: Int(hot.y.rounded()))
+        let hotX = Int16(clamping: Int((hot.x * scaleX).rounded()))
+        let hotY = Int16(clamping: Int((hot.y * scaleY).rounded()))
 
         var rgba = Data(count: w * h * 4)
         let ok = rgba.withUnsafeMutableBytes { raw -> Bool in
