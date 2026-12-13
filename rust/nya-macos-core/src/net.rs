@@ -135,8 +135,6 @@ fn build_start_stream(cfg: &StartConfig, slot: u32, display_id: u32) -> pb::Star
 }
 
 const BAD_LOSS_PCT: f32 = 10.0;
-const BAD_FOR: Duration = Duration::from_secs(20);
-const BAD_P2P_FOR: Duration = Duration::from_secs(12);
 
 enum LoopOutcome {
     UserQuit,
@@ -749,7 +747,8 @@ async fn run_once(
 
     let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut bad_loss_since: Option<std::time::Instant> = None;
+    let mut bad_p2p_score: u32 = 0;
+    let mut bad_udp_score: u32 = 0;
     let is_auto_transport = {
         let t = cfg.transport.trim().to_ascii_lowercase();
         t.is_empty() || t == "auto"
@@ -766,38 +765,45 @@ async fn run_once(
                         if !path_kind.via_tcp() {
                             if let Some(Msg::ServerStats(ref s)) = m.msg {
                                 if s.slot == 0 {
+                                    let active_tick = s.bitrate_kbps >= 250 || s.fps >= 4 || s.path_loss_pct > 0.0;
                                     let is_p2p_with_relay = matches!(path_kind, PathKind::HolePunchedUdp) && has_usable_relay;
                                     if is_p2p_with_relay {
-                                        if s.path_loss_pct >= BAD_LOSS_PCT {
-                                            let since = *bad_loss_since.get_or_insert_with(std::time::Instant::now);
-                                            if since.elapsed() >= BAD_P2P_FOR {
-                                                let loss_pct = s.path_loss_pct;
-                                                conn.close(0u32.into(), b"p2p_loss_fallback_relay");
-                                                return LoopOutcome::SwitchTransport {
-                                                    learned_fp: Some(fp_hex),
-                                                    last_addr: direct_last_addr,
-                                                    prefer_tcp_reason: None,
-                                                    fallback_relay_reason: Some(format!("P2P 丢包严重（{loss_pct:.0}%）")),
-                                                };
-                                            }
-                                        } else {
-                                            bad_loss_since = None;
+                                        if s.path_loss_pct >= 12.0 {
+                                            bad_p2p_score += 2;
+                                        } else if s.path_loss_pct >= 5.0
+                                            || (s.path_loss_pct >= 3.0 && s.path_rtt_ms >= 260.0)
+                                        {
+                                            bad_p2p_score += 1;
+                                        } else if active_tick && s.path_loss_pct < 2.5 {
+                                            bad_p2p_score = bad_p2p_score.saturating_sub(1);
+                                        }
+                                        if bad_p2p_score >= 6 {
+                                            let loss_pct = s.path_loss_pct;
+                                            conn.close(0u32.into(), b"p2p_loss_fallback_relay");
+                                            return LoopOutcome::SwitchTransport {
+                                                learned_fp: Some(fp_hex),
+                                                last_addr: direct_last_addr,
+                                                prefer_tcp_reason: None,
+                                                fallback_relay_reason: Some(format!("P2P 跨网丢包较高（{loss_pct:.0}%）")),
+                                            };
                                         }
                                     } else if is_auto_transport {
-                                        if s.path_loss_pct >= BAD_LOSS_PCT {
-                                            let since = *bad_loss_since.get_or_insert_with(std::time::Instant::now);
-                                            if since.elapsed() >= BAD_FOR {
-                                                let loss_pct = s.path_loss_pct;
-                                                conn.close(0u32.into(), b"udp_loss_switch_tcp");
-                                                return LoopOutcome::SwitchTransport {
-                                                    learned_fp: Some(fp_hex),
-                                                    last_addr: direct_last_addr,
-                                                    prefer_tcp_reason: Some(format!("UDP 丢包严重（{loss_pct:.0}%）")),
-                                                    fallback_relay_reason: None,
-                                                };
-                                            }
-                                        } else {
-                                            bad_loss_since = None;
+                                        if s.path_loss_pct >= 20.0 {
+                                            bad_udp_score += 2;
+                                        } else if s.path_loss_pct >= BAD_LOSS_PCT {
+                                            bad_udp_score += 1;
+                                        } else if active_tick && s.path_loss_pct < 4.0 {
+                                            bad_udp_score = bad_udp_score.saturating_sub(1);
+                                        }
+                                        if bad_udp_score >= 10 {
+                                            let loss_pct = s.path_loss_pct;
+                                            conn.close(0u32.into(), b"udp_loss_switch_tcp");
+                                            return LoopOutcome::SwitchTransport {
+                                                learned_fp: Some(fp_hex),
+                                                last_addr: direct_last_addr,
+                                                prefer_tcp_reason: Some(format!("UDP 丢包严重（{loss_pct:.0}%）")),
+                                                fallback_relay_reason: None,
+                                            };
                                         }
                                     }
                                 }

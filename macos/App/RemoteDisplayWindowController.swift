@@ -24,6 +24,7 @@ struct RemoteStreamStats {
     var rttMs: Double = 0
     var lossPct: Double = 0
     var fecPercent: Int = 0
+    var bitrateNote: String = ""
     var captureNote: String = ""
     var width: Int = 0
     var height: Int = 0
@@ -725,6 +726,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         rttMs: Double,
         lossPct: Double,
         fecPercent: Int,
+        bitrateNote: String,
         captureNote: String
     ) {
         stats.fps = fps
@@ -736,6 +738,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         if rttMs > 0 { stats.rttMs = rttMs }
         stats.lossPct = lossPct
         stats.fecPercent = fecPercent
+        stats.bitrateNote = bitrateNote
         stats.captureNote = captureNote
         refreshBadges()
     }
@@ -866,6 +869,9 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
                 String(format: "采集 %.1f ms · 编码 %.1f ms%@", self.stats.captureMsP50, self.stats.encodeMsP50, encP99),
                 "声音：\(soundStr)\(micStr) · 模式：\(self.isGameMode ? "游戏" : "办公")",
             ]
+            if !self.stats.bitrateNote.isEmpty {
+                lines.append("码率调节：\(self.stats.bitrateNote)")
+            }
             if !self.stats.captureNote.isEmpty {
                 lines.append("⚠ \(self.stats.captureNote)")
             }

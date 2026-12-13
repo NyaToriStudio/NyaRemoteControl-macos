@@ -12,6 +12,7 @@ pub struct Sample {
     pub sent_packets: u64,
     pub sent_bytes: u64,
     pub backlog_bytes: u64,
+    pub throttled_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -44,25 +45,26 @@ pub fn policy_name(p: BitratePolicy) -> &'static str {
 fn params(p: BitratePolicy) -> Params {
     match p {
         BitratePolicy::Smooth => Params {
-            backlog_ms: 200,
+            backlog_ms: 150,
             queue: Some((Duration::from_millis(80), 1.0)),
             loss: Some(0.05),
-            sustained: 2,
+            sustained: 1,
             floor: 0.15,
         },
         BitratePolicy::Balanced => Params {
-            backlog_ms: 400,
+            backlog_ms: 220,
             queue: Some((Duration::from_millis(150), 1.5)),
             loss: None,
-            sustained: 3,
-            floor: 0.35,
+            sustained: 1,
+            floor: 0.20,
         },
+        // Note: macOS ABR samples at 1 Hz (vs 4 Hz on Windows), so `sustained: 1` = 1 second.
         _ => Params {
-            backlog_ms: 1000,
+            backlog_ms: 250,
             queue: None,
             loss: None,
-            sustained: 8,
-            floor: 0.6,
+            sustained: 1,
+            floor: 0.20,
         },
     }
 }
@@ -151,7 +153,7 @@ impl Abr {
         let prev = self.prev.replace(*s);
         if let Some(prev) = prev {
             let dt = (s.now - prev.now).as_secs_f64();
-            if dt > 0.0 && (prev.backlog_bytes > 0 || s.backlog_bytes > 0) {
+            if dt > 0.0 && (prev.backlog_bytes > 0 || s.backlog_bytes > 0 || s.throttled_ms > 0) {
                 let kbps = s.sent_bytes.saturating_sub(prev.sent_bytes) as f64 * 8.0 / 1000.0 / dt;
                 let fresh = self.rate_kbps > 0.0 && s.now - self.rate_at < RATE_FRESH;
                 self.rate_kbps = if fresh {
@@ -162,10 +164,11 @@ impl Abr {
                 self.rate_at = s.now;
             }
         }
-        let backlog_ms = s.backlog_bytes * 8 / self.target.max(1) as u64;
-        self.backlog_now_ms = backlog_ms;
-        if backlog_ms > self.p.backlog_ms {
-            return Some(format!("发送积压 {backlog_ms} ms"));
+        let wire_backlog_ms = s.backlog_bytes * 8 / self.target.max(1) as u64;
+        let effective_backlog_ms = wire_backlog_ms.max(s.throttled_ms);
+        self.backlog_now_ms = wire_backlog_ms;
+        if effective_backlog_ms > self.p.backlog_ms {
+            return Some(format!("发送积压 {effective_backlog_ms} ms"));
         }
         if let Some((fixed, factor)) = self.p.queue {
             let queue = s.rtt.saturating_sub(min_rtt);
@@ -237,5 +240,48 @@ impl Abr {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_adapts_on_throttled_wire_down_to_20_pct_and_recovers_to_full() {
+        let t0 = Instant::now();
+        let mut a = Abr::new(20_000, BitratePolicy::Quality, t0).unwrap();
+        let mut sent_bytes = 0u64;
+
+        // 15 seconds on a 3.5 Mbps constrained P2P link where wire pacing throttles >300 ms/s:
+        // steps smoothly down to the 20% floor (4_000 kbps).
+        for sec in 1..=15 {
+            sent_bytes += 3_500 * 1000 / 8;
+            a.update(Sample {
+                now: t0 + Duration::from_secs(sec),
+                rtt: Duration::from_millis(35),
+                lost_packets: sec * 2,
+                sent_packets: sec * 350,
+                sent_bytes,
+                backlog_bytes: 150_000,
+                throttled_ms: 350,
+            });
+        }
+        assert_eq!(a.current_target(), 4_000);
+
+        // Congestion clears: climbs right back to 100% max clarity (20_000 kbps).
+        for sec in 16..=30 {
+            sent_bytes += 20_000 * 1000 / 8;
+            a.update(Sample {
+                now: t0 + Duration::from_secs(sec),
+                rtt: Duration::from_millis(35),
+                lost_packets: 30,
+                sent_packets: sec * 1000,
+                sent_bytes,
+                backlog_bytes: 0,
+                throttled_ms: 0,
+            });
+        }
+        assert_eq!(a.current_target(), 20_000);
     }
 }

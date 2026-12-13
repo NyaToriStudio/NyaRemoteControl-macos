@@ -859,6 +859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let rtt = ev["path_rtt_ms"] as? Double ?? 0
             let loss = ev["path_loss_pct"] as? Double ?? 0
             let fec = ev["fec_percent"] as? Int ?? 0
+            let bitrateNote = ev["bitrate_note"] as? String ?? ""
             let note = ev["capture_note"] as? String ?? ""
             displayWindows[slot]?.updateStats(
                 fps: fps,
@@ -870,6 +871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 rttMs: rtt,
                 lossPct: loss,
                 fecPercent: fec,
+                bitrateNote: bitrateNote,
                 captureNote: note
             )
         case "disconnected":

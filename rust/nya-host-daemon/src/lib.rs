@@ -390,7 +390,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         None
     };
 
-    let (video_tx, _) = broadcast::channel(96);
+    let (video_tx, _) = broadcast::channel(8);
     let (audio_tx, _) = broadcast::channel(128);
     let (cursor_tx, _) = broadcast::channel(128);
     let update_wake = Arc::new(tokio::sync::Notify::new());
@@ -883,6 +883,8 @@ async fn handle_agent_connection(state: Arc<Mutex<DaemonState>>, stream: UnixStr
 struct SlotMetrics {
     frames_sent: AtomicU32,
     bytes_sent: AtomicU64,
+    total_bytes_written: AtomicU64,
+    throttled_ms: AtomicU64,
     fec_percent: AtomicU32,
     encode_us_samples: std::sync::Mutex<Vec<u32>>,
     capture_us_samples: std::sync::Mutex<Vec<u32>>,
@@ -893,10 +895,22 @@ impl SlotMetrics {
         Self {
             frames_sent: AtomicU32::new(0),
             bytes_sent: AtomicU64::new(0),
+            total_bytes_written: AtomicU64::new(0),
+            throttled_ms: AtomicU64::new(0),
             fec_percent: AtomicU32::new(initial_fec),
             encode_us_samples: std::sync::Mutex::new(Vec::with_capacity(128)),
             capture_us_samples: std::sync::Mutex::new(Vec::with_capacity(128)),
         }
+    }
+}
+
+fn backlog_estimate(written: u64, udp_tx: u64, baseline: &mut i64) -> u64 {
+    let backlog = written as i64 - (udp_tx as i64 - *baseline);
+    if backlog < 0 {
+        *baseline -= backlog;
+        0
+    } else {
+        backlog as u64
     }
 }
 
@@ -1536,6 +1550,7 @@ async fn handle_quic_client(
                         let conn_v = conn.clone();
                         let mut vrx = video_rx.resubscribe();
                         let metrics_v = metrics.clone();
+                        let st_v = state.clone();
                         let video_handle = tokio::spawn(async move {
                             let mut uni_stream = if !use_datagram {
                                 let Ok(mut vtx) = conn_v.open_uni().await else { return };
@@ -1549,9 +1564,44 @@ async fn handle_quic_client(
                             };
 
                             let mut frame_id: u64 = 1;
-                            while let Ok(f) = vrx.recv().await {
+                            let mut wire_baseline: i64 = conn_v.stats().udp_tx.bytes as i64;
+                            let mut needs_keyframe_after_lag = false;
+                            let mut last_kf_req = Instant::now() - Duration::from_secs(2);
+                            loop {
+                                let f = match vrx.recv().await {
+                                    Ok(f) => f,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                        // Network drained slower than capture: skip stale buffered frames so
+                                        // animations stay real-time instead of slow-motion, and request a fresh IDR.
+                                        needs_keyframe_after_lag = true;
+                                        if last_kf_req.elapsed() >= Duration::from_millis(300) {
+                                            last_kf_req = Instant::now();
+                                            let s = st_v.lock().await;
+                                            if let Some(tx) = &s.agent_tx {
+                                                let cmd = json!({ "slot": slot });
+                                                let _ = tx.send((agent_tag::FORCE_KEYFRAME, cmd.to_string().into_bytes()));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                };
                                 if f.slot as u32 != slot {
                                     continue;
+                                }
+                                if needs_keyframe_after_lag {
+                                    if (f.flags & nya_proto::frame::frame_flags::KEYFRAME) == 0 {
+                                        if last_kf_req.elapsed() >= Duration::from_millis(350) {
+                                            last_kf_req = Instant::now();
+                                            let s = st_v.lock().await;
+                                            if let Some(tx) = &s.agent_tx {
+                                                let cmd = json!({ "slot": slot });
+                                                let _ = tx.send((agent_tag::FORCE_KEYFRAME, cmd.to_string().into_bytes()));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    needs_keyframe_after_lag = false;
                                 }
                                 let hdr = VideoFrameHeader {
                                     flags: f.flags,
@@ -1580,6 +1630,7 @@ async fn handle_quic_client(
                                     }
                                 }
 
+                                let mut wire_bytes = packet.len() as u64 + 4;
                                 if let Some(vtx) = &mut uni_stream {
                                     let len = (packet.len() as u32).to_le_bytes();
                                     if vtx.write_all(&len).await.is_err() || vtx.write_all(&packet).await.is_err() {
@@ -1588,6 +1639,7 @@ async fn handle_quic_client(
                                 } else {
                                     let max_dg = conn_v.max_datagram_size().unwrap_or(1200).max(256);
                                     let fec = metrics_v.fec_percent.load(Ordering::Relaxed);
+                                    wire_bytes = 0;
                                     if let Ok(shards) = videodgram::split(
                                         slot as u8,
                                         stream_id,
@@ -1597,10 +1649,33 @@ async fn handle_quic_client(
                                         fec,
                                     ) {
                                         for sh in shards {
-                                            if conn_v.send_datagram(sh.into()).is_err() {
-                                                break;
+                                            wire_bytes += sh.len() as u64;
+                                            if let Err(nya_transport::quinn::SendDatagramError::ConnectionLost(_)) =
+                                                conn_v.send_datagram_wait(sh.into()).await
+                                            {
+                                                return;
                                             }
                                         }
+                                    }
+                                }
+
+                                let total_written = metrics_v
+                                    .total_bytes_written
+                                    .fetch_add(wire_bytes, Ordering::Relaxed)
+                                    + wire_bytes;
+                                let limit = (wire_bytes.saturating_mul(2)).clamp(96 * 1024, 320 * 1024);
+                                if backlog_estimate(total_written, conn_v.stats().udp_tx.bytes, &mut wire_baseline) > limit {
+                                    let t0 = Instant::now();
+                                    let deadline = tokio::time::Instant::now() + Duration::from_millis(160);
+                                    while tokio::time::Instant::now() < deadline {
+                                        tokio::time::sleep(Duration::from_millis(4)).await;
+                                        if backlog_estimate(total_written, conn_v.stats().udp_tx.bytes, &mut wire_baseline) <= limit {
+                                            break;
+                                        }
+                                    }
+                                    let waited = t0.elapsed().as_millis() as u64;
+                                    if waited > 0 {
+                                        metrics_v.throttled_ms.fetch_add(waited, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -1616,6 +1691,7 @@ async fn handle_quic_client(
                             let mut abr_ctl = abr::Abr::new(max_kbps, resolved_policy, Instant::now());
                             let mut prev_sent_pkts = 0u64;
                             let mut prev_lost_pkts = 0u64;
+                            let mut abr_baseline: i64 = conn_s.stats().udp_tx.bytes as i64;
                             let mut tick = tokio::time::interval(Duration::from_secs(1));
                             tick.tick().await; // skip immediate tick
                             loop {
@@ -1634,6 +1710,12 @@ async fn handle_quic_client(
                                     0.0
                                 };
 
+                                let backlog = backlog_estimate(
+                                    metrics_s.total_bytes_written.load(Ordering::Relaxed),
+                                    qstats.udp_tx.bytes,
+                                    &mut abr_baseline,
+                                );
+                                let throttled = metrics_s.throttled_ms.swap(0, Ordering::Relaxed);
                                 let now = Instant::now();
                                 let mut target_kbps = max_kbps;
                                 let mut note = String::new();
@@ -1644,7 +1726,8 @@ async fn handle_quic_client(
                                         lost_packets: lost_pkts,
                                         sent_packets: sent_pkts,
                                         sent_bytes: qstats.udp_tx.bytes,
-                                        backlog_bytes: 0,
+                                        backlog_bytes: backlog,
+                                        throttled_ms: throttled,
                                     }) {
                                         let s = st_s.lock().await;
                                         let is_op = s.clients_connected.iter().any(|c| c.id == conn_id && c.controlling);
