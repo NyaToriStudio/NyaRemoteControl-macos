@@ -111,15 +111,25 @@ final class VirtualDisplayAndPrivacy {
     }
 
     /// Called when the last client disconnects: immediately restores local keyboard/mouse and
-    /// physical screen visibility/brightness so nobody at the Mac is locked out, and schedules
-    /// virtual display teardown after 15 seconds (cancelled if the client reconnects quickly).
-    func handleClientDisconnected() {
+    /// physical screen visibility/brightness so nobody at the Mac is locked out.
+    /// When `immediate` is true (clean user disconnect / host kick), destroys virtual displays
+    /// right away; otherwise schedules teardown after 15 seconds (cancelled if the client
+    /// reconnects quickly after a network hiccup or route switch).
+    func handleClientDisconnected(immediate: Bool = false) {
         DispatchQueue.main.async {
             self.setBlockLocalInput(enabled: false)
             self.setPrivacyOverlay(enabled: false)
 
             guard !self.virtualScreens.isEmpty else { return }
             self.disconnectRestoreWork?.cancel()
+            self.disconnectRestoreWork = nil
+
+            if immediate {
+                self.destroyAllVirtualDisplays()
+                self.onDisplaysChanged?()
+                return
+            }
+
             let work = DispatchWorkItem { [weak me = self] in
                 guard let me else { return }
                 me.destroyAllVirtualDisplays()

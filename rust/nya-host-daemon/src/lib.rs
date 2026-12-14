@@ -1303,6 +1303,7 @@ async fn handle_quic_client(
     let mut client_caps: Option<pb::ClientCaps> = None;
     let mut active_webdav: Option<webdav_mount::RunningWebDav> = None;
 
+    let mut clean_disconnect = false;
     loop {
         tokio::select! {
             Some(reason) = kick_rx.recv() => {
@@ -1311,6 +1312,7 @@ async fn handle_quic_client(
                 });
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 conn.close(0u32.into(), reason.as_bytes());
+                clean_disconnect = true;
                 break;
             }
             read_res = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN) => {
@@ -1961,9 +1963,20 @@ async fn handle_quic_client(
                         }
                         st.broadcast_roles();
                     }
-                    Msg::Bye(_) => break,
+                    Msg::Bye(_) => {
+                        clean_disconnect = true;
+                        break;
+                    }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    if !clean_disconnect {
+        if let Some(nya_transport::quinn::ConnectionError::ApplicationClosed(ac)) = conn.close_reason() {
+            if ac.reason.as_ref() == b"bye" {
+                clean_disconnect = true;
             }
         }
     }
@@ -2015,7 +2028,8 @@ async fn handle_quic_client(
                 info.stream_desc.clear();
             }
             if let Some(tx) = &st.agent_tx {
-                let _ = tx.send((agent_tag::STOP_CAPTURE, Vec::new()));
+                let cmd = json!({ "restore_now": clean_disconnect }).to_string().into_bytes();
+                let _ = tx.send((agent_tag::STOP_CAPTURE, cmd));
             }
         }
     }

@@ -320,6 +320,7 @@ bridge.onStopCapture = { cfg in
             refreshCursorSlots()
         }
     } else {
+        let restoreNow = cfg["restore_now"] as? Bool ?? false
         Task {
             let all = takeAllPipelines()
             for p in all {
@@ -328,7 +329,7 @@ bridge.onStopCapture = { cfg in
             cursor.stop()
             injector.releaseAll()
             virtualMic.stop()
-            privacy.handleClientDisconnected()
+            privacy.handleClientDisconnected(immediate: restoreNow)
         }
     }
 }
