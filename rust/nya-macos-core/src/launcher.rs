@@ -591,7 +591,7 @@ impl AppController {
 
                 let my_pid = std::process::id();
                 let my_uid = unsafe { libc::geteuid() };
-                let has_service = gh::service_plist_installed();
+                let has_service = gh::service_targets_bundle(&app_bundle);
                 let parent_writable = app_bundle.parent().is_some_and(gh::dir_is_writable);
 
                 if has_service {

@@ -12,6 +12,8 @@
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>AbandonProcessGroup</key>
+    <true/>
     <key>StandardOutPath</key>
     <string>/Library/Logs/NyaRemoteControl/daemon.out.log</string>
     <key>StandardErrorPath</key>

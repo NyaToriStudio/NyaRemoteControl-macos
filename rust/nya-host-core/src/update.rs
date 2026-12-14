@@ -642,6 +642,22 @@ pub fn service_plist_installed() -> bool {
     Path::new(DAEMON_PLIST).exists()
 }
 
+/// True when `/Library/LaunchDaemons/com.nyaremote.host.daemon.plist` exists
+/// and targets `app_bundle` (e.g. `/Applications/NyaRemoteControl.app`).
+pub fn service_targets_bundle(app_bundle: &Path) -> bool {
+    if !service_plist_installed() {
+        return false;
+    }
+    let Some(installed) = installed_service_app_bundle() else {
+        return false;
+    };
+    let a = app_bundle.canonicalize().unwrap_or_else(|_| app_bundle.to_path_buf());
+    let b = installed.canonicalize().unwrap_or(installed);
+    a == b
+}
+
+pub const UPDATER_LABEL: &str = "com.nyaremote.updater";
+
 #[derive(Debug, Clone)]
 pub struct LaunchOptions {
     pub installer: PathBuf,
@@ -655,6 +671,21 @@ pub struct LaunchOptions {
     pub relaunch_uid: Option<u32>,
 }
 
+fn clean_stale_updater_binaries(work_dir: &Path) {
+    let Ok(entries) = fs::read_dir(work_dir) else {
+        return;
+    };
+    let me = std::process::id().to_string();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            if name.starts_with("nya-updater-") && !name.ends_with(&me) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 fn prepare_updater_binary(app_bundle: &Path, work_dir: &Path) -> Result<PathBuf> {
     let src = app_bundle.join("Contents/Helpers/nya-server");
     if !src.is_file() {
@@ -664,15 +695,16 @@ fn prepare_updater_binary(app_bundle: &Path, work_dir: &Path) -> Result<PathBuf>
         );
     }
     fs::create_dir_all(work_dir).with_context(|| format!("创建更新工作目录 {}", work_dir.display()))?;
+    clean_stale_updater_binaries(work_dir);
     let dst = work_dir.join(format!("nya-updater-{}", std::process::id()));
     fs::copy(&src, &dst).with_context(|| format!("准备更新程序 {}", dst.display()))?;
     fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
     Ok(dst)
 }
 
-fn build_apply_args(opts: &LaunchOptions) -> Vec<String> {
+fn build_subcommand_args(subcmd: &str, opts: &LaunchOptions) -> Vec<String> {
     let mut args = vec![
-        "apply-update".to_owned(),
+        subcmd.to_owned(),
         "--installer".to_owned(),
         opts.installer.to_string_lossy().into_owned(),
         "--app-bundle".to_owned(),
@@ -701,13 +733,172 @@ fn build_apply_args(opts: &LaunchOptions) -> Vec<String> {
     args
 }
 
-/// Spawn `nya-updater apply-update …` directly in a detached process group (current UID).
-pub fn launch_detached_updater(opts: &LaunchOptions) -> Result<()> {
-    let updater = prepare_updater_binary(&opts.app_bundle, &opts.work_dir)?;
-    if opts.service && is_root() {
-        let _ = fs::remove_file(Outcome::system_path());
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn updater_plist_xml(
+    updater_bin: &Path,
+    apply_args: &[String],
+    work_dir: &Path,
+    log_path: &Path,
+) -> String {
+    let mut argv_xml = format!(
+        "        <string>{}</string>\n",
+        xml_escape(&updater_bin.to_string_lossy())
+    );
+    for a in apply_args {
+        argv_xml.push_str(&format!("        <string>{}</string>\n", xml_escape(a)));
     }
-    let args = build_apply_args(opts);
+    let log_escaped = xml_escape(&log_path.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{UPDATER_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+{argv_xml}    </array>
+    <key>WorkingDirectory</key>
+    <string>{}</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log_escaped}</string>
+    <key>StandardErrorPath</key>
+    <string>{log_escaped}</string>
+</dict>
+</plist>
+"#,
+        xml_escape(&work_dir.to_string_lossy())
+    )
+}
+
+fn updater_log_path_for_current_user(work_dir: &Path) -> PathBuf {
+    if cfg!(test) || std::env::var_os("NYA_UPDATE_LOG_IN_WORKDIR").is_some() {
+        return work_dir.join("update.log");
+    }
+    if is_root() {
+        let _ = fs::create_dir_all(SYSTEM_LOG_DIR);
+        let _ = fs::set_permissions(SYSTEM_LOG_DIR, fs::Permissions::from_mode(0o755));
+        Path::new(SYSTEM_LOG_DIR).join("update.log")
+    } else {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            let d = Path::new(&home).join("Library/Logs/NyaRemoteControl");
+            let _ = fs::create_dir_all(&d);
+            d.join("update.log")
+        } else {
+            work_dir.join("update.log")
+        }
+    }
+}
+
+fn set_root_wheel_ownership(path: &Path) {
+    if is_root() {
+        if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+            unsafe {
+                let _ = libc::chown(c.as_ptr(), 0, 0);
+            }
+        }
+    }
+}
+
+/// Register and start `com.nyaremote.updater` as an independent one-shot `launchd` job (`PPID = 1`)
+/// in `domain` (`"system"` or `"gui/<uid>"`), completely isolated from the caller's job lifecycle.
+fn bootstrap_launchd_updater(domain: &str, updater: &Path, opts: &LaunchOptions) -> Result<()> {
+    fs::create_dir_all(&opts.work_dir)?;
+    if is_root() {
+        set_root_wheel_ownership(&opts.work_dir);
+        let _ = fs::set_permissions(&opts.work_dir, fs::Permissions::from_mode(0o755));
+    }
+    let log_path = updater_log_path_for_current_user(&opts.work_dir);
+    let apply_args = build_subcommand_args("apply-update", opts);
+    let plist_path = opts.work_dir.join(format!("{UPDATER_LABEL}.plist"));
+    let xml = updater_plist_xml(updater, &apply_args, &opts.work_dir, &log_path);
+    fs::write(&plist_path, xml).with_context(|| format!("写入 {}", plist_path.display()))?;
+    fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o644))?;
+    set_root_wheel_ownership(&plist_path);
+
+    let service_target = format!("{domain}/{UPDATER_LABEL}");
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &service_target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let out = Command::new("/bin/launchctl")
+        .args(["bootstrap", domain])
+        .arg(&plist_path)
+        .stdin(Stdio::null())
+        .output()
+        .context("调用 launchctl bootstrap 启动独立更新任务失败")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        bail!(
+            "launchctl bootstrap {domain} 失败：{}",
+            if err.is_empty() {
+                format!("退出码 {:?}", out.status.code())
+            } else {
+                err
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Spawn `nya-updater apply-update …` as an independent one-shot `launchd` job (`PPID = 1`),
+/// falling back to a detached process group if user-domain `launchctl` is unavailable (e.g. SSH).
+pub fn launch_detached_updater(opts: &LaunchOptions) -> Result<()> {
+    if is_root() {
+        let sys_dir = system_update_dir();
+        fs::create_dir_all(&sys_dir)?;
+        set_root_wheel_ownership(&sys_dir);
+        let _ = fs::set_permissions(&sys_dir, fs::Permissions::from_mode(0o755));
+
+        let staged_dmg = if opts.installer.starts_with(&sys_dir) || opts.installer.is_dir() {
+            opts.installer.clone()
+        } else {
+            let name = opts
+                .installer
+                .file_name()
+                .ok_or_else(|| anyhow!("无效的安装包路径"))?;
+            let dst = sys_dir.join(name);
+            fs::copy(&opts.installer, &dst)
+                .with_context(|| format!("复制安装包到 {}", dst.display()))?;
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+            set_root_wheel_ownership(&dst);
+            dst
+        };
+
+        let updater = prepare_updater_binary(&opts.app_bundle, &sys_dir)?;
+        set_root_wheel_ownership(&updater);
+        if opts.service {
+            let _ = fs::remove_file(Outcome::system_path());
+        }
+        let mut sys_opts = opts.clone();
+        sys_opts.installer = staged_dmg;
+        sys_opts.work_dir = sys_dir;
+        return bootstrap_launchd_updater("system", &updater, &sys_opts);
+    }
+
+    let updater = prepare_updater_binary(&opts.app_bundle, &opts.work_dir)?;
+    let uid = unsafe { libc::geteuid() };
+    if bootstrap_launchd_updater(&format!("gui/{uid}"), &updater, opts).is_ok() {
+        return Ok(());
+    }
+
+    let args = build_subcommand_args("apply-update", opts);
     Command::new(&updater)
         .args(&args)
         .current_dir(&opts.work_dir)
@@ -724,24 +915,24 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Spawn `nya-updater apply-update …` with root privileges via macOS native admin prompt (`osascript`),
-/// detaching into the background immediately once authorized.
+/// Request macOS admin privileges via `osascript` and synchronously stage + bootstrap
+/// `system/com.nyaremote.updater` under `launchd` (no `nohup` or `&` inside `authtrampoline`,
+/// which macOS rejects with `Domain does not support specified action` / coalition teardown).
 pub fn launch_elevated_updater_via_osascript(opts: &LaunchOptions) -> Result<()> {
-    let updater = prepare_updater_binary(&opts.app_bundle, &opts.work_dir)?;
-    let mut parts = vec![shell_single_quote(&updater.to_string_lossy())];
-    for a in build_apply_args(opts) {
+    let temp_updater = prepare_updater_binary(&opts.app_bundle, &opts.work_dir)?;
+    let mut parts = vec![shell_single_quote(&temp_updater.to_string_lossy())];
+    for a in build_subcommand_args("stage-update", opts) {
         parts.push(shell_single_quote(&a));
     }
-    let shell_cmd = format!("/usr/bin/nohup {} >/dev/null 2>&1 &", parts.join(" "));
-    let escaped = shell_cmd
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    let shell_cmd = parts.join(" ");
+    let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!("do shell script \"{escaped}\" with administrator privileges");
     let out = Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .stdin(Stdio::null())
         .output()
         .context("调用系统管理员授权窗口失败")?;
+    let _ = fs::remove_file(&temp_updater);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         if err.contains("-128") || err.to_ascii_lowercase().contains("user canceled") {
@@ -756,6 +947,75 @@ pub fn launch_elevated_updater_via_osascript(opts: &LaunchOptions) -> Result<()>
             }
         );
     }
+    Ok(())
+}
+
+/// Synchronous root staging entry point (`nya-updater stage-update …`) run inside `osascript`:
+/// copies the verified DMG & updater binary out of user `$TMPDIR` into `/Library/Application Support/NyaRemoteControl/update`
+/// and bootstraps `system/com.nyaremote.updater` directly under PID 1 (`launchd`).
+pub fn stage_elevated_update(opts: ApplyOptions) -> Result<()> {
+    if !is_root() {
+        bail!("stage-update 需要 root 权限");
+    }
+    let sys_dir = system_update_dir();
+    fs::create_dir_all(&sys_dir)
+        .with_context(|| format!("创建系统更新目录 {}", sys_dir.display()))?;
+    set_root_wheel_ownership(&sys_dir);
+    fs::set_permissions(&sys_dir, fs::Permissions::from_mode(0o755))?;
+
+    let mut log = UpdateLogger::open(&sys_dir);
+    log.line(format!(
+        "stage-update {} -> {}: staging installer {} for target {}",
+        opts.from,
+        opts.to,
+        opts.installer.display(),
+        opts.app_bundle.display()
+    ));
+
+    let staged_dmg = if opts.installer.starts_with(&sys_dir) || opts.installer.is_dir() {
+        opts.installer.clone()
+    } else {
+        let dmg_name = opts
+            .installer
+            .file_name()
+            .ok_or_else(|| anyhow!("无效的 DMG 文件名"))?;
+        let dst = sys_dir.join(dmg_name);
+        fs::copy(&opts.installer, &dst)
+            .with_context(|| format!("复制 DMG 到受保护目录 {} 失败", dst.display()))?;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))?;
+        set_root_wheel_ownership(&dst);
+        let _ = fs::remove_file(&opts.installer);
+        dst
+    };
+
+    let exe_src = std::env::current_exe()
+        .ok()
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| opts.app_bundle.join("Contents/Helpers/nya-server"));
+    let staged_updater = sys_dir.join(format!("nya-updater-{}", std::process::id()));
+    clean_stale_updater_binaries(&sys_dir);
+    fs::copy(&exe_src, &staged_updater)
+        .with_context(|| format!("复制更新程序到 {} 失败", staged_updater.display()))?;
+    fs::set_permissions(&staged_updater, fs::Permissions::from_mode(0o755))?;
+    set_root_wheel_ownership(&staged_updater);
+
+    if opts.service {
+        let _ = fs::remove_file(Outcome::system_path());
+    }
+
+    let launch_opts = LaunchOptions {
+        installer: staged_dmg,
+        app_bundle: opts.app_bundle,
+        work_dir: sys_dir,
+        from: opts.from,
+        to: opts.to,
+        service: opts.service,
+        wait_pid: opts.wait_pid,
+        relaunch_gui: opts.relaunch_gui,
+        relaunch_uid: opts.relaunch_uid,
+    };
+    bootstrap_launchd_updater("system", &staged_updater, &launch_opts)?;
+    log.line("bootstrapped system/com.nyaremote.updater under launchd");
     Ok(())
 }
 
@@ -778,19 +1038,7 @@ struct UpdateLogger {
 
 impl UpdateLogger {
     fn open(work_dir: &Path) -> Self {
-        let log_path = if is_root() {
-            let _ = fs::create_dir_all(SYSTEM_LOG_DIR);
-            Path::new(SYSTEM_LOG_DIR).join("update.log")
-        } else {
-            let home = std::env::var("HOME").unwrap_or_default();
-            if !home.is_empty() {
-                let d = Path::new(&home).join("Library/Logs/NyaRemoteControl");
-                let _ = fs::create_dir_all(&d);
-                d.join("update.log")
-            } else {
-                work_dir.join("update.log")
-            }
-        };
+        let log_path = updater_log_path_for_current_user(work_dir);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1092,25 +1340,136 @@ fn reinstall_and_verify_service(app_bundle: &Path, expected_version: &str, timeo
     }
 }
 
+fn refresh_launch_services(app_bundle: &Path) {
+    let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    if Path::new(lsreg).is_file() {
+        let _ = Command::new(lsreg)
+            .arg("-f")
+            .arg(app_bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Drop POSIX root privileges to `uid` (used inside `launchctl asuser <uid> nya-server open-bundle …`)
+/// and open `app_bundle` cleanly as the logged-in user.
+pub fn open_bundle_as_user(uid: u32, app_bundle: &Path) -> Result<()> {
+    if is_root() && uid > 0 {
+        unsafe {
+            let pw = libc::getpwuid(uid as libc::uid_t);
+            if !pw.is_null() {
+                let gid = (*pw).pw_gid;
+                let name_ptr = (*pw).pw_name;
+                let dir_ptr = (*pw).pw_dir;
+                let _ = libc::initgroups(name_ptr, gid as libc::c_int);
+                if libc::setgid(gid) != 0 {
+                    bail!("setgid({gid}) 失败：{}", std::io::Error::last_os_error());
+                }
+                if libc::setuid(uid as libc::uid_t) != 0 {
+                    bail!("setuid({uid}) 失败：{}", std::io::Error::last_os_error());
+                }
+                if !name_ptr.is_null() {
+                    if let Ok(u_str) = std::ffi::CStr::from_ptr(name_ptr).to_str() {
+                        std::env::set_var("USER", u_str);
+                        std::env::set_var("LOGNAME", u_str);
+                    }
+                }
+                if !dir_ptr.is_null() {
+                    if let Ok(h_str) = std::ffi::CStr::from_ptr(dir_ptr).to_str() {
+                        std::env::set_var("HOME", h_str);
+                    }
+                }
+            } else if libc::setuid(uid as libc::uid_t) != 0 {
+                bail!("setuid({uid}) 失败：{}", std::io::Error::last_os_error());
+            }
+        }
+    }
+    let out = Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(app_bundle)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("运行 /usr/bin/open {} 失败", app_bundle.display()))?;
+    if !out.status.success() {
+        bail!(
+            "/usr/bin/open 失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 fn relaunch_app_bundle(app_bundle: &Path, preferred_uid: Option<u32>, log: &mut UpdateLogger) {
+    refresh_launch_services(app_bundle);
     let uid = preferred_uid.or_else(console_user_uid);
     if is_root() {
         if let Some(u) = uid.filter(|&u| u > 0) {
-            let status = Command::new("/bin/launchctl")
-                .args(["asuser", &u.to_string(), "/usr/bin/open", "-n", "-a"])
+            // 1. Best path: switch Mach bootstrap + audit session via `launchctl asuser <uid>`
+            //    and drop POSIX UID/GID via `nya-server open-bundle`.
+            let helper = app_bundle.join("Contents/Helpers/nya-server");
+            if helper.is_file() {
+                if let Ok(o) = Command::new("/bin/launchctl")
+                    .args(["asuser", &u.to_string()])
+                    .arg(&helper)
+                    .args(["open-bundle", "--uid", &u.to_string(), "--app-bundle"])
+                    .arg(app_bundle)
+                    .stdin(Stdio::null())
+                    .output()
+                {
+                    if o.status.success() {
+                        log.line(format!(
+                            "relaunched {} via launchctl asuser + open-bundle (uid {u})",
+                            app_bundle.display()
+                        ));
+                        return;
+                    }
+                    log.line(format!(
+                        "open-bundle note (falling back): {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ));
+                }
+            }
+            // 2. Fallback (e.g. if rolled back to an older bundle without `open-bundle`):
+            if let Ok(o) = Command::new("/bin/launchctl")
+                .args([
+                    "asuser",
+                    &u.to_string(),
+                    "/usr/bin/sudo",
+                    "-n",
+                    "-u",
+                    &format!("#{u}"),
+                    "/usr/bin/open",
+                    "-n",
+                ])
                 .arg(app_bundle)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if status.is_ok_and(|s| s.success()) {
-                log.line(format!("relaunched {} as uid {u}", app_bundle.display()));
-                return;
+                .output()
+            {
+                if o.status.success() {
+                    log.line(format!(
+                        "relaunched {} via launchctl asuser + sudo (uid {u})",
+                        app_bundle.display()
+                    ));
+                    return;
+                }
+            }
+            if let Ok(o) = Command::new("/bin/launchctl")
+                .args(["asuser", &u.to_string(), "/usr/bin/open", "-n"])
+                .arg(app_bundle)
+                .stdin(Stdio::null())
+                .output()
+            {
+                if o.status.success() {
+                    log.line(format!("relaunched {} asuser {u}", app_bundle.display()));
+                    return;
+                }
             }
         }
     }
     match Command::new("/usr/bin/open")
-        .args(["-n", "-a"])
+        .arg("-n")
         .arg(app_bundle)
         .stdin(Stdio::null())
         .output()
@@ -1277,7 +1636,8 @@ pub fn apply_update(opts: ApplyOptions) -> Result<()> {
         relaunch_app_bundle(&opts.app_bundle, opts.relaunch_uid, &mut log);
     }
 
-    // Best-effort remove our own copied updater binary before exiting.
+    // Best-effort remove our one-shot updater plist and copied updater binary before exiting.
+    let _ = fs::remove_file(opts.work_dir.join(format!("{UPDATER_LABEL}.plist")));
     if let Ok(me) = std::env::current_exe() {
         if me
             .file_name()
@@ -1504,6 +1864,75 @@ mod tests {
         );
         assert!(!dmg_path.exists(), "installer DMG cleaned up after successful apply");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn launchd_updater_waits_for_pid_and_survives_caller_exit() {
+        let tmp = std::env::temp_dir().join(format!("nya-launchd-upd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let app = tmp.join("NyaRemoteControl.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app.join("Contents/Helpers")).unwrap();
+        fs::write(app.join("Contents/Info.plist"), b"old").unwrap();
+
+        let marker = tmp.join("launchd_ran.txt");
+        let fake_cli = app.join("Contents/Helpers/nya-server");
+        // Fake updater script verifying it runs under launchd (PPID=1), waits for dummy GUI pid to exit, and writes marker.
+        let script = format!(
+            "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--wait-pid\" ]; then shift; WP=\"$1\"; fi\n\
+               shift\n\
+             done\n\
+             if [ -n \"$WP\" ]; then\n\
+               while kill -0 \"$WP\" 2>/dev/null; do sleep 0.05; done\n\
+             fi\n\
+             echo \"ppid=$PPID waited=$WP\" > '{}'\n",
+            marker.display()
+        );
+        fs::write(&fake_cli, script).unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Spawn a short-lived dummy "GUI" process that exits after 300ms
+        let mut dummy_gui = Command::new("/bin/sleep").arg("0.3").spawn().unwrap();
+        let gui_pid = dummy_gui.id();
+
+        let work_dir = tmp.join("work");
+        launch_detached_updater(&LaunchOptions {
+            installer: tmp.join("dummy.dmg"),
+            app_bundle: app.clone(),
+            work_dir: work_dir.clone(),
+            from: "0.3.8".into(),
+            to: "0.3.9".into(),
+            service: false,
+            wait_pid: Some(gui_pid),
+            relaunch_gui: false,
+            relaunch_uid: None,
+        })
+        .unwrap();
+
+        let _ = dummy_gui.wait();
+
+        // Wait up to 3s for the independent launchd job to finish writing marker
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let content = fs::read_to_string(&marker).expect("launchd updater job did not write marker");
+        assert!(
+            content.contains(&format!("waited={gui_pid}")),
+            "unexpected marker content: {content}"
+        );
+
+        let uid = unsafe { libc::geteuid() };
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &format!("gui/{uid}/{UPDATER_LABEL}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

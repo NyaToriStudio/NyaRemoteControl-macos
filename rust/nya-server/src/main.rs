@@ -105,6 +105,36 @@ enum Cmd {
         #[arg(long)]
         relaunch_uid: Option<u32>,
     },
+    /// 管理员授权同步暂存并向 launchd 注册一次性更新任务（由 osascript 调用）
+    #[command(name = "stage-update", hide = true)]
+    StageUpdate {
+        #[arg(long)]
+        installer: PathBuf,
+        #[arg(long)]
+        app_bundle: PathBuf,
+        #[arg(long)]
+        work_dir: PathBuf,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        service: bool,
+        #[arg(long)]
+        wait_pid: Option<u32>,
+        #[arg(long)]
+        relaunch_gui: bool,
+        #[arg(long)]
+        relaunch_uid: Option<u32>,
+    },
+    /// 在指定登录用户的 Mach bootstrap 与 UID/GID 下重新打开 .app（由 launchctl asuser 调用）
+    #[command(name = "open-bundle", hide = true)]
+    OpenBundle {
+        #[arg(long)]
+        uid: u32,
+        #[arg(long)]
+        app_bundle: PathBuf,
+    },
     /// 运行被控端硬件、权限与音频诊断
     Diag {
         /// 把结果另存到文件
@@ -186,6 +216,28 @@ fn real_main(cli: Cli) -> Result<()> {
             relaunch_gui,
             relaunch_uid,
         }),
+        Cmd::StageUpdate {
+            installer,
+            app_bundle,
+            work_dir,
+            from,
+            to,
+            service,
+            wait_pid,
+            relaunch_gui,
+            relaunch_uid,
+        } => gh::stage_elevated_update(ApplyOptions {
+            installer,
+            app_bundle,
+            work_dir,
+            from,
+            to,
+            service,
+            wait_pid,
+            relaunch_gui,
+            relaunch_uid,
+        }),
+        Cmd::OpenBundle { uid, app_bundle } => gh::open_bundle_as_user(uid, &app_bundle),
         Cmd::Diag { out } => cmd_diag(out.as_deref()),
         Cmd::InstallPrinter { backend_src } => install_cups_printer(backend_src.as_deref()),
     }
@@ -646,7 +698,7 @@ fn cmd_update(install: bool) -> Result<()> {
     if gh::is_on_dmg_volume(&app_bundle) {
         bail!("当前程序位于只读 DMG 卷宗中，请先将 NyaRemoteControl.app 拖入“应用程序”文件夹");
     }
-    let has_service = gh::service_plist_installed();
+    let has_service = gh::service_targets_bundle(&app_bundle);
     let parent_writable = app_bundle.parent().is_some_and(gh::dir_is_writable);
     if (has_service || !parent_writable) && !is_root() {
         bail!("替换应用包或更新后台服务需要管理员权限，请运行：sudo nya-server update --install");

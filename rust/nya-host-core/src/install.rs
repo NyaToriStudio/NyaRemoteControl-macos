@@ -149,6 +149,8 @@ fn daemon_plist_xml(daemon_bin: &Path) -> String {
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>AbandonProcessGroup</key>
+    <true/>
     <key>StandardOutPath</key>
     <string>{SYSTEM_LOG_DIR}/service.log</string>
     <key>StandardErrorPath</key>
@@ -182,6 +184,8 @@ fn agent_plist_xml(label: &str, session_type: &str, agent_bin: &Path) -> String 
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
+    <true/>
+    <key>AbandonProcessGroup</key>
     <true/>
     <key>StandardOutPath</key>
     <string>/tmp/nyaremote-helper-{}.log</string>
