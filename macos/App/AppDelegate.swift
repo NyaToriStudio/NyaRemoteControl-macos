@@ -939,6 +939,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                     case "quit_for_update":
                         ClientLogger.log("[Update] Quitting application for silent background update...")
+                        if let sf = ev["status_file"] as? String, !sf.isEmpty {
+                            let fromVer = ev["from"] as? String ?? ""
+                            let toVer = ev["to"] as? String ?? ""
+                            launchDetachedUpdateHud(statusFile: sf, from: fromVer, to: toVer)
+                        }
                         self.appStopping = true
                         self.stopSession()
                         self.hostService.lock()

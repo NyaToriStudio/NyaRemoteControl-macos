@@ -2390,6 +2390,7 @@ async fn daemon_apply_update(state: &Arc<Mutex<DaemonState>>) -> Result<String> 
                 wait_pid: None,
                 relaunch_gui: false,
                 relaunch_uid: None,
+                status_file: None,
             })
         });
 
@@ -2425,6 +2426,11 @@ async fn daemon_apply_verified_dmg(state: &Arc<Mutex<DaemonState>>, req: &Value)
     );
     let wait_pid = req.get("wait_pid").and_then(Value::as_u64).map(|n| n as u32);
     let relaunch_uid = req.get("relaunch_uid").and_then(Value::as_u64).map(|n| n as u32);
+    let status_file = req
+        .get("status_file")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let Some(expected_bundle) = gh::installed_service_app_bundle() else {
         anyhow::bail!("未找到已安装的服务应用包");
@@ -2465,6 +2471,15 @@ async fn daemon_apply_verified_dmg(state: &Arc<Mutex<DaemonState>>, req: &Value)
             anyhow::bail!("安装包 SHA-256 校验未通过（实际 {got_sha}，期望 {want_sha}）");
         }
 
+        gh::write_status_file(
+            status_file.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+            &rel.version,
+            15,
+            "正在等待旧版本退出…",
+            false,
+            true,
+        );
         gh::launch_detached_updater(&gh::LaunchOptions {
             installer: staged_dmg,
             app_bundle: canon_exp,
@@ -2475,6 +2490,7 @@ async fn daemon_apply_verified_dmg(state: &Arc<Mutex<DaemonState>>, req: &Value)
             wait_pid,
             relaunch_gui: true,
             relaunch_uid,
+            status_file,
         })?;
         Ok(rel.version)
     })

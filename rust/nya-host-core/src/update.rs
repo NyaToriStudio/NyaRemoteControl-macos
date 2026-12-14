@@ -669,6 +669,7 @@ pub struct LaunchOptions {
     pub wait_pid: Option<u32>,
     pub relaunch_gui: bool,
     pub relaunch_uid: Option<u32>,
+    pub status_file: Option<PathBuf>,
 }
 
 fn clean_stale_updater_binaries(work_dir: &Path) {
@@ -729,6 +730,10 @@ fn build_subcommand_args(subcmd: &str, opts: &LaunchOptions) -> Vec<String> {
     if let Some(uid) = opts.relaunch_uid {
         args.push("--relaunch-uid".into());
         args.push(uid.to_string());
+    }
+    if let Some(sf) = &opts.status_file {
+        args.push("--status-file".into());
+        args.push(sf.to_string_lossy().into_owned());
     }
     args
 }
@@ -1007,13 +1012,23 @@ pub fn stage_elevated_update(opts: ApplyOptions) -> Result<()> {
         installer: staged_dmg,
         app_bundle: opts.app_bundle,
         work_dir: sys_dir,
-        from: opts.from,
-        to: opts.to,
+        from: opts.from.clone(),
+        to: opts.to.clone(),
         service: opts.service,
         wait_pid: opts.wait_pid,
         relaunch_gui: opts.relaunch_gui,
         relaunch_uid: opts.relaunch_uid,
+        status_file: opts.status_file.clone(),
     };
+    write_status_file(
+        opts.status_file.as_deref(),
+        &opts.from,
+        &opts.to,
+        15,
+        "正在等待旧版本退出…",
+        false,
+        true,
+    );
     bootstrap_launchd_updater("system", &staged_updater, &launch_opts)?;
     log.line("bootstrapped system/com.nyaremote.updater under launchd");
     Ok(())
@@ -1030,6 +1045,38 @@ pub struct ApplyOptions {
     pub wait_pid: Option<u32>,
     pub relaunch_gui: bool,
     pub relaunch_uid: Option<u32>,
+    pub status_file: Option<PathBuf>,
+}
+
+/// Atomically write human-readable update progress JSON (`0644`) for the macOS floating HUD.
+pub fn write_status_file(
+    path: Option<&Path>,
+    from: &str,
+    to: &str,
+    progress: u32,
+    step: &str,
+    done: bool,
+    ok: bool,
+) {
+    let Some(p) = path else { return };
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = json!({
+        "from": from,
+        "to": to,
+        "progress": progress.min(100),
+        "step": step,
+        "done": done,
+        "ok": ok,
+        "unix": unix_now(),
+    })
+    .to_string();
+    let tmp = p.with_extension("json.tmp");
+    if fs::write(&tmp, payload).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+        let _ = fs::rename(&tmp, p);
+    }
 }
 
 struct UpdateLogger {
@@ -1499,6 +1546,15 @@ pub fn apply_update(opts: ApplyOptions) -> Result<()> {
     ));
 
     if let Some(pid) = opts.wait_pid {
+        write_status_file(
+            opts.status_file.as_deref(),
+            &opts.from,
+            &opts.to,
+            18,
+            "正在等待旧版本退出…",
+            false,
+            true,
+        );
         if !wait_pid_exit(pid, Duration::from_secs(30)) {
             log.line(format!("pid {pid} did not exit within 30s; proceeding to terminate bundle processes"));
         }
@@ -1533,6 +1589,15 @@ pub fn apply_update(opts: ApplyOptions) -> Result<()> {
             .ok_or_else(|| anyhow!("目标 .app 名称无效"))?;
 
         // 1. Mount DMG (or accept a directory containing a `.app` in tests) and validate the new bundle.
+        write_status_file(
+            opts.status_file.as_deref(),
+            &opts.from,
+            &opts.to,
+            28,
+            "正在挂载并校验安装包…",
+            false,
+            true,
+        );
         let (_guard, src_app) = if opts.installer.is_dir() {
             (None, find_app_in_dir(&opts.installer, Some(base))?)
         } else {
@@ -1544,15 +1609,46 @@ pub fn apply_update(opts: ApplyOptions) -> Result<()> {
         log.line(format!("verified new bundle inside DMG: {}", src_app.display()));
 
         // 2. Back up current `.app` and pre-stage `.<App>.app.new` BEFORE stopping live services.
+        write_status_file(
+            opts.status_file.as_deref(),
+            &opts.from,
+            &opts.to,
+            42,
+            "正在备份当前版本…",
+            false,
+            true,
+        );
         ditto_copy(&opts.app_bundle, &backup_app).context("备份旧版本应用")?;
         log.line("backed up current .app bundle");
 
+        write_status_file(
+            opts.status_file.as_deref(),
+            &opts.from,
+            &opts.to,
+            56,
+            "正在准备新版本应用…",
+            false,
+            true,
+        );
         let staged_new = parent.join(format!(".{base}.new"));
         ditto_copy(&src_app, &staged_new).context("写入暂存新版本应用")?;
         clear_quarantine(&staged_new);
         log.line("pre-staged new .app bundle and cleared quarantine xattr");
 
         // 3. Stop service (if root & installed) and any remaining processes inside the old `.app`.
+        write_status_file(
+            opts.status_file.as_deref(),
+            &opts.from,
+            &opts.to,
+            70,
+            if manage_service {
+                "正在停止后台服务并替换应用…"
+            } else {
+                "正在替换应用程序…"
+            },
+            false,
+            true,
+        );
         if manage_service {
             let _ = control_service(false, true);
             log.line("stopped LaunchDaemon & LaunchAgent");
@@ -1568,6 +1664,15 @@ pub fn apply_update(opts: ApplyOptions) -> Result<()> {
 
         // 5. Re-register & verify LaunchDaemon + LaunchAgent if service was installed.
         if manage_service {
+            write_status_file(
+                opts.status_file.as_deref(),
+                &opts.from,
+                &opts.to,
+                84,
+                "正在重启后台被控服务…",
+                false,
+                true,
+            );
             reinstall_and_verify_service(&opts.app_bundle, &opts.to, Duration::from_secs(45))?;
             log.line("new LaunchDaemon answered health check with target version");
         }
@@ -1633,8 +1738,31 @@ pub fn apply_update(opts: ApplyOptions) -> Result<()> {
     }
 
     if opts.relaunch_gui {
+        write_status_file(
+            opts.status_file.as_deref(),
+            &opts.from,
+            &opts.to,
+            95,
+            if outcome.ok {
+                "正在重新打开 NyaRemoteControl…"
+            } else {
+                "正在恢复并重新打开旧版本…"
+            },
+            false,
+            outcome.ok,
+        );
         relaunch_app_bundle(&opts.app_bundle, opts.relaunch_uid, &mut log);
     }
+
+    write_status_file(
+        opts.status_file.as_deref(),
+        &opts.from,
+        &opts.to,
+        100,
+        &outcome.message,
+        true,
+        outcome.ok,
+    );
 
     // Best-effort remove our one-shot updater plist and copied updater binary before exiting.
     let _ = fs::remove_file(opts.work_dir.join(format!("{UPDATER_LABEL}.plist")));
@@ -1838,6 +1966,7 @@ mod tests {
             wait_pid: None,
             relaunch_gui: false,
             relaunch_uid: None,
+            status_file: None,
         });
         assert!(err.is_err());
         assert_eq!(
@@ -1856,6 +1985,7 @@ mod tests {
             wait_pid: None,
             relaunch_gui: false,
             relaunch_uid: None,
+            status_file: None,
         })
         .unwrap();
         assert_eq!(
@@ -1911,6 +2041,7 @@ mod tests {
             wait_pid: Some(gui_pid),
             relaunch_gui: false,
             relaunch_uid: None,
+            status_file: None,
         })
         .unwrap();
 

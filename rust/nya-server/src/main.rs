@@ -104,6 +104,8 @@ enum Cmd {
         relaunch_gui: bool,
         #[arg(long)]
         relaunch_uid: Option<u32>,
+        #[arg(long)]
+        status_file: Option<PathBuf>,
     },
     /// 管理员授权同步暂存并向 launchd 注册一次性更新任务（由 osascript 调用）
     #[command(name = "stage-update", hide = true)]
@@ -126,6 +128,8 @@ enum Cmd {
         relaunch_gui: bool,
         #[arg(long)]
         relaunch_uid: Option<u32>,
+        #[arg(long)]
+        status_file: Option<PathBuf>,
     },
     /// 在指定登录用户的 Mach bootstrap 与 UID/GID 下重新打开 .app（由 launchctl asuser 调用）
     #[command(name = "open-bundle", hide = true)]
@@ -205,6 +209,7 @@ fn real_main(cli: Cli) -> Result<()> {
             wait_pid,
             relaunch_gui,
             relaunch_uid,
+            status_file,
         } => gh::apply_update(ApplyOptions {
             installer,
             app_bundle,
@@ -215,6 +220,7 @@ fn real_main(cli: Cli) -> Result<()> {
             wait_pid,
             relaunch_gui,
             relaunch_uid,
+            status_file,
         }),
         Cmd::StageUpdate {
             installer,
@@ -226,6 +232,7 @@ fn real_main(cli: Cli) -> Result<()> {
             wait_pid,
             relaunch_gui,
             relaunch_uid,
+            status_file,
         } => gh::stage_elevated_update(ApplyOptions {
             installer,
             app_bundle,
@@ -236,6 +243,7 @@ fn real_main(cli: Cli) -> Result<()> {
             wait_pid,
             relaunch_gui,
             relaunch_uid,
+            status_file,
         }),
         Cmd::OpenBundle { uid, app_bundle } => gh::open_bundle_as_user(uid, &app_bundle),
         Cmd::Diag { out } => cmd_diag(out.as_deref()),
@@ -731,6 +739,7 @@ fn cmd_update(install: bool) -> Result<()> {
         wait_pid: None,
         relaunch_gui: false,
         relaunch_uid: None,
+        status_file: None,
     })?;
     println!("后台静默更新已启动（目标版本 {}）", rel.version);
     Ok(())

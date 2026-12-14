@@ -571,7 +571,7 @@ impl AppController {
             let total_hint = rel.installer.size.max(1);
             let mut last_pct = 0u32;
 
-            let step = (|| -> anyhow::Result<()> {
+            let step = (|| -> anyhow::Result<PathBuf> {
                 let dmg = gh::download_installer(&rel, &dl_dir, &mut |done, total| {
                     let pct = (done * 100 / total.unwrap_or(total_hint).max(1)).min(100) as u32;
                     if pct != last_pct {
@@ -593,6 +593,23 @@ impl AppController {
                 let my_uid = unsafe { libc::geteuid() };
                 let has_service = gh::service_targets_bundle(&app_bundle);
                 let parent_writable = app_bundle.parent().is_some_and(gh::dir_is_writable);
+                let needs_root = has_service || !parent_writable;
+                let status_file = if needs_root {
+                    PathBuf::from(nya_host_core::SYSTEM_LOG_DIR).join("update-status.json")
+                } else {
+                    work_dir.join("update-status.json")
+                };
+                if !needs_root {
+                    gh::write_status_file(
+                        Some(&status_file),
+                        env!("CARGO_PKG_VERSION"),
+                        &rel.version,
+                        15,
+                        "正在等待旧版本退出…",
+                        false,
+                        true,
+                    );
+                }
 
                 if has_service {
                     // Try passwordless handoff to the running root LaunchDaemon first
@@ -604,6 +621,7 @@ impl AppController {
                             "app_bundle": app_bundle.to_string_lossy(),
                             "wait_pid": my_pid,
                             "relaunch_uid": my_uid,
+                            "status_file": status_file.to_string_lossy(),
                         }),
                     );
                     if daemon_try.is_err() {
@@ -617,6 +635,7 @@ impl AppController {
                             wait_pid: Some(my_pid),
                             relaunch_gui: true,
                             relaunch_uid: Some(my_uid),
+                            status_file: Some(status_file.clone()),
                         })?;
                     }
                 } else if parent_writable {
@@ -630,6 +649,7 @@ impl AppController {
                         wait_pid: Some(my_pid),
                         relaunch_gui: true,
                         relaunch_uid: Some(my_uid),
+                        status_file: Some(status_file.clone()),
                     })?;
                 } else {
                     gh::launch_elevated_updater_via_osascript(&LaunchOptions {
@@ -642,14 +662,20 @@ impl AppController {
                         wait_pid: Some(my_pid),
                         relaunch_gui: true,
                         relaunch_uid: Some(my_uid),
+                        status_file: Some(status_file.clone()),
                     })?;
                 }
-                Ok(())
+                Ok(status_file)
             })();
 
             match step {
-                Ok(()) => {
-                    let _ = inner.events_tx.send(json!({ "kind": "quit_for_update" }));
+                Ok(status_file) => {
+                    let _ = inner.events_tx.send(json!({
+                        "kind": "quit_for_update",
+                        "status_file": status_file.to_string_lossy(),
+                        "from": env!("CARGO_PKG_VERSION"),
+                        "to": rel.version,
+                    }));
                 }
                 Err(e) => {
                     let msg = format!("更新失败：{e:#}");
