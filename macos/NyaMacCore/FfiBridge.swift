@@ -253,6 +253,11 @@ public final class NyaSessionClient {
         if let h = handle { nya_session_request_clipboard_files(h, transferId, forPaste) }
     }
 
+    public func fetchClipboardOffer(transferId: UInt64, timeoutMs: UInt32 = 120_000) -> Bool {
+        guard let h = handle else { return false }
+        return nya_session_fetch_clipboard_offer(h, transferId, timeoutMs)
+    }
+
     public func cancelTransfer(_ transferId: UInt64) {
         if let h = handle { nya_session_cancel_transfer(h, transferId) }
     }

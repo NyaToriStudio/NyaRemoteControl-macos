@@ -28,8 +28,17 @@ pub struct TransferHub {
 
 impl TransferHub {
     pub fn paste_cache_dir(uid: u32) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("nyaremote-clipcache-{uid}"));
+        // Use `/tmp` rather than `std::env::temp_dir()`: when `nya-host-daemon` runs as root,
+        // `std::env::temp_dir()` points to `/var/folders/zz/.../T` (0700 root:wheel), which
+        // Finder running as the logged-in user cannot traverse!
+        let dir = PathBuf::from("/tmp").join(format!("nyaremote-clipcache-{uid}"));
         let _ = std::fs::create_dir_all(&dir);
+        chown_for_user(&dir, &dir, uid);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
         files::prune_cache(&dir);
         dir
     }

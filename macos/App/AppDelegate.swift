@@ -864,8 +864,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let small = UInt32(ev["small_motor"] as? Int ?? 0)
             gamepad?.rumble(index: idx, largeMotor: large, smallMotor: small)
         case "file_offer":
-            if let tid = ev["transfer_id"] as? UInt64 {
-                session.requestClipboardFiles(transferId: tid, forPaste: false)
+            let tid = (ev["transfer_id"] as? NSNumber)?.uint64Value ?? 0
+            let topPaths = ev["top_paths"] as? [String] ?? []
+            if tid != 0, !topPaths.isEmpty {
+                clipboard?.registerPromisedFileOffer(transferId: tid, topLevelTargetPaths: topPaths)
             }
         case "pong":
             if let rtt = ev["rtt_ms"] as? Double {

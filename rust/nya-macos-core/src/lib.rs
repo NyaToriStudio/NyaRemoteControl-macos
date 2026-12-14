@@ -555,6 +555,20 @@ pub extern "C" fn nya_session_request_clipboard_files(
 }
 
 #[no_mangle]
+pub extern "C" fn nya_session_fetch_clipboard_offer(
+    session: *mut Session,
+    transfer_id: u64,
+    timeout_ms: u32,
+) -> bool {
+    if session.is_null() {
+        return false;
+    }
+    let s = unsafe { &*session };
+    let timeout = Duration::from_millis(timeout_ms.max(1000) as u64);
+    s.shared.fetch_clipboard_offer(transfer_id, timeout)
+}
+
+#[no_mangle]
 pub extern "C" fn nya_session_cancel_transfer(session: *mut Session, transfer_id: u64) {
     if !session.is_null() {
         let s = unsafe { &*session };

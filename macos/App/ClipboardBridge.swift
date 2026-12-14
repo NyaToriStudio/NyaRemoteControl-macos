@@ -1,16 +1,22 @@
 import AppKit
 import NyaMacCore
 
-/// Bidirectional macOS `NSPasteboard` bridge (text, CF_DIB images, and file offers).
-final class ClipboardBridge {
+/// Bidirectional macOS `NSPasteboard` bridge (text, CF_DIB images, and lazy on-demand file offers).
+final class ClipboardBridge: NSObject, NSPasteboardItemDataProvider {
     private let session: NyaSessionClient
     private var timer: Timer?
     private var lastChangeCount: Int
-    private var suppressNext = false
+
+    // Active promised remote file offer state for `NSPasteboardItemDataProvider`
+    private let promiseLock = NSLock()
+    private var activeOfferId: UInt64 = 0
+    private var activeOfferFetched = false
+    private var itemUrlByItem: [ObjectIdentifier: URL] = [:]
 
     init(session: NyaSessionClient) {
         self.session = session
         self.lastChangeCount = NSPasteboard.general.changeCount
+        super.init()
     }
 
     func start() {
@@ -22,11 +28,15 @@ final class ClipboardBridge {
     func stop() {
         timer?.invalidate()
         timer = nil
+        promiseLock.lock()
+        activeOfferId = 0
+        activeOfferFetched = false
+        itemUrlByItem.removeAll()
+        promiseLock.unlock()
     }
 
     func applyRemoteText(_ text: String) {
         DispatchQueue.main.async {
-            self.suppressNext = true
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
@@ -51,7 +61,6 @@ final class ClipboardBridge {
             ), let dst = rep.bitmapData else { return }
             img.rgba.copyBytes(to: dst, count: img.rgba.count)
             guard let png = rep.representation(using: .png, properties: [:]) else { return }
-            self.suppressNext = true
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setData(png, forType: .png)
@@ -63,7 +72,6 @@ final class ClipboardBridge {
         let urls = paths.map { URL(fileURLWithPath: $0) as NSURL }
         guard !urls.isEmpty else { return }
         DispatchQueue.main.async {
-            self.suppressNext = true
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects(urls)
@@ -71,17 +79,73 @@ final class ClipboardBridge {
         }
     }
 
+    /// Register lazy on-demand promised file URLs for an incoming remote `FileOffer`.
+    /// Zero bytes are transferred until a macOS app (e.g. Finder on `⌘V`) actually requests `.fileURL`.
+    func registerPromisedFileOffer(transferId: UInt64, topLevelTargetPaths: [String]) {
+        guard !topLevelTargetPaths.isEmpty else { return }
+        DispatchQueue.main.async {
+            self.promiseLock.lock()
+            self.activeOfferId = transferId
+            self.activeOfferFetched = false
+            self.itemUrlByItem.removeAll()
+
+            var items: [NSPasteboardItem] = []
+            for p in topLevelTargetPaths {
+                let item = NSPasteboardItem()
+                let url = URL(fileURLWithPath: p)
+                self.itemUrlByItem[ObjectIdentifier(item)] = url
+                item.setDataProvider(self, forTypes: [.fileURL])
+                items.append(item)
+            }
+            self.promiseLock.unlock()
+
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects(items)
+            self.lastChangeCount = pb.changeCount
+        }
+    }
+
+    // MARK: - NSPasteboardItemDataProvider (fires on ⌘V paste)
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        guard type == .fileURL else { return }
+        promiseLock.lock()
+        let tid = activeOfferId
+        let alreadyFetched = activeOfferFetched
+        let url = itemUrlByItem[ObjectIdentifier(item)]
+        promiseLock.unlock()
+
+        guard tid != 0, let url else { return }
+        if !alreadyFetched {
+            let ok = session.fetchClipboardOffer(transferId: tid)
+            promiseLock.lock()
+            if activeOfferId == tid {
+                activeOfferFetched = ok
+            }
+            promiseLock.unlock()
+            if !ok { return }
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        item.setString(url.absoluteString, forType: .fileURL)
+    }
+
+    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+        promiseLock.lock()
+        activeOfferId = 0
+        activeOfferFetched = false
+        itemUrlByItem.removeAll()
+        promiseLock.unlock()
+    }
+
     private func pollLocalPasteboard() {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChangeCount else { return }
         lastChangeCount = pb.changeCount
-        if suppressNext {
-            suppressNext = false
-            return
-        }
 
-        if let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty {
-            let paths = urls.filter { $0.isFileURL }.map { $0.path }
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            let paths = urls.map { $0.path }.filter { !$0.isEmpty }
             if !paths.isEmpty,
                let data = try? JSONSerialization.data(withJSONObject: paths),
                let json = String(data: data, encoding: .utf8) {

@@ -168,6 +168,8 @@ pub struct Shared {
     verify_reply: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
     pub shares: Mutex<Arc<nya_transport::folders::Shares>>,
     pub pending_offers: Mutex<HashMap<u64, Vec<nya_transport::files::Item>>>,
+    pub incoming_clip: nya_transport::clipfiles::Incoming,
+    paste_waiters: Mutex<HashMap<u64, Vec<std::sync::mpsc::Sender<bool>>>>,
     dgram_stats: Mutex<nya_transport::videodgram::DgramStats>,
     next_transfer_id: std::sync::atomic::AtomicU64,
 }
@@ -261,6 +263,88 @@ impl Shared {
             let _ = tx.send(accept);
         }
     }
+
+    pub fn paste_cache_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join("nyaremote-client-clipcache");
+        let _ = std::fs::create_dir_all(&dir);
+        nya_transport::files::prune_cache(&dir);
+        dir
+    }
+
+    /// Register a remote `FileOffer` into the lazy paste cache without requesting any bytes yet,
+    /// returning the top-level target paths for `NSPasteboardItemDataProvider`.
+    pub fn register_remote_offer(&self, offer: &pb::FileOffer) -> Vec<String> {
+        let cache = Self::paste_cache_dir();
+        self.incoming_clip.register(offer, &cache);
+        let offer_root = cache.join(format!("{:016x}", offer.transfer_id));
+        nya_transport::files::top_level(
+            &offer_root,
+            offer.files.iter().map(|f| {
+                if f.path.is_empty() {
+                    f.name.clone()
+                } else {
+                    f.path.clone()
+                }
+            }),
+        )
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+    }
+
+    /// Synchronously request and wait for a promised clipboard file offer when macOS actually pastes.
+    pub fn fetch_clipboard_offer(&self, transfer_id: u64, timeout: Duration) -> bool {
+        use nya_transport::clipfiles::Paste;
+        let rx = match self.incoming_clip.paste(transfer_id) {
+            Paste::Ready(_) => return true,
+            Paste::Failed(_) | Paste::Unknown => return false,
+            Paste::Request => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.paste_waiters
+                    .lock()
+                    .unwrap()
+                    .entry(transfer_id)
+                    .or_default()
+                    .push(tx);
+                let _ = self.cmds.send(NetCmd::RequestFiles {
+                    transfer_id,
+                    for_paste: true,
+                });
+                rx
+            }
+            Paste::Wait => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.paste_waiters
+                    .lock()
+                    .unwrap()
+                    .entry(transfer_id)
+                    .or_default()
+                    .push(tx);
+                rx
+            }
+        };
+        rx.recv_timeout(timeout).unwrap_or(false)
+    }
+
+    pub fn notify_paste_waiters(&self, transfer_id: u64, ok: bool) {
+        if let Some(waiters) = self.paste_waiters.lock().unwrap().remove(&transfer_id) {
+            for w in waiters {
+                let _ = w.send(ok);
+            }
+        }
+    }
+
+    pub fn fail_all_paste_waiters(&self, reason: &str) {
+        for tid in self.incoming_clip.fail_all(reason) {
+            self.notify_paste_waiters(tid, false);
+        }
+        let mut all = self.paste_waiters.lock().unwrap();
+        for (_, waiters) in all.drain() {
+            for w in waiters {
+                let _ = w.send(false);
+            }
+        }
+    }
 }
 
 pub enum Next<T> {
@@ -300,6 +384,8 @@ impl Session {
             verify_reply: Mutex::new(None),
             shares: Mutex::new(Arc::new(initial_shares)),
             pending_offers: Mutex::new(HashMap::new()),
+            incoming_clip: nya_transport::clipfiles::Incoming::default(),
+            paste_waiters: Mutex::new(HashMap::new()),
             dgram_stats: Mutex::new(nya_transport::videodgram::DgramStats::default()),
             next_transfer_id: std::sync::atomic::AtomicU64::new(1),
         });
@@ -329,6 +415,7 @@ impl Session {
     pub fn stop(&self) {
         self.shared.submit_pairing_code(None);
         self.shared.submit_verify(false);
+        self.shared.fail_all_paste_waiters("会话已结束");
         let _ = self.shared.cmds.send(NetCmd::Quit);
     }
 

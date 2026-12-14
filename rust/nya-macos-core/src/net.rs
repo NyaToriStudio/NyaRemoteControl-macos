@@ -21,7 +21,6 @@ use nya_transport::identity::{peer_fingerprint, Fingerprint, Identity};
 use nya_transport::pairing::{self, PairingKey, Transcript};
 use nya_transport::{files, videodgram, PathKind, RouteMode};
 use serde_json::json;
-use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
 use crate::session::{ctl, NetCmd, Shared, StartConfig};
@@ -171,7 +170,9 @@ pub async fn run(
         let now = std::time::Instant::now();
         let prefer_tcp = prefer_tcp_until.is_some_and(|t| now < t);
         let avoid_p2p = avoid_p2p_until.is_some_and(|t| now < t);
-        match run_once(&identity, &mut cfg, &shared, &mut cmds, ever_connected, prefer_tcp, avoid_p2p).await {
+        let outcome = run_once(&identity, &mut cfg, &shared, &mut cmds, ever_connected, prefer_tcp, avoid_p2p).await;
+        shared.fail_all_paste_waiters("连接已断开");
+        match outcome {
             LoopOutcome::UserQuit => {
                 shared.emit(json!({ "type": "disconnected", "reason": "" }));
                 return;
@@ -610,91 +611,7 @@ async fn run_once(
                         }
                         stream_type::FILE => {
                             let Ok(hdr) = files::read_header(&mut rx).await else { return };
-                            let purpose = pb::FilePurpose::try_from(hdr.purpose).unwrap_or(pb::FilePurpose::Save);
-                            let flag = fl.cancels().flag(hdr.transfer_id);
-                            let mut crx = files::Cancellable::new(&mut rx, flag);
-                            match purpose {
-                                pb::FilePurpose::ClipboardImage => {
-                                    if hdr.size <= files::MAX_IMAGE_BYTES {
-                                        let mut bytes = vec![0u8; hdr.size as usize];
-                                        if crx.read_exact(&mut bytes).await.is_ok() {
-                                            let b64 = base64::Engine::encode(
-                                                &base64::engine::general_purpose::STANDARD,
-                                                &bytes,
-                                            );
-                                            sh.emit(json!({ "type": "clipboard_image", "dib_b64": b64 }));
-                                        }
-                                    }
-                                }
-                                pb::FilePurpose::Print => {
-                                    let print_dir = dl_dir.join("打印");
-                                    if let Ok(saved) = files::receive_to_dir(&mut crx, &hdr, &print_dir, |_| {}).await {
-                                        sh.emit(json!({
-                                            "type": "print_pdf",
-                                            "path": saved.to_string_lossy(),
-                                            "name": hdr.name,
-                                        }));
-                                    }
-                                }
-                                _ => {
-                                    let mut done: u64 = 0;
-                                    let total = hdr.size;
-                                    let tid = hdr.transfer_id;
-                                    let name = hdr.name.clone();
-                                    let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
-                                    let sh_p = sh.clone();
-                                    let res = files::receive_to_dir(&mut crx, &hdr, &dl_dir, |n| {
-                                        done = done.saturating_add(n);
-                                        if last_emit.elapsed() >= Duration::from_millis(120) {
-                                            last_emit = std::time::Instant::now();
-                                            sh_p.emit(json!({
-                                                "type": "file_progress",
-                                                "transfer_id": tid,
-                                                "direction": "recv",
-                                                "name": name,
-                                                "done": done,
-                                                "total": total,
-                                                "finished": false,
-                                                "ok": true,
-                                            }));
-                                        }
-                                    })
-                                    .await;
-                                    match res {
-                                        Ok(saved) => {
-                                            sh.emit(json!({
-                                                "type": "file_progress",
-                                                "transfer_id": tid,
-                                                "direction": "recv",
-                                                "name": hdr.name,
-                                                "done": total,
-                                                "total": total,
-                                                "finished": true,
-                                                "ok": true,
-                                            }));
-                                            sh.emit(json!({
-                                                "type": "file_received",
-                                                "transfer_id": hdr.transfer_id,
-                                                "path": saved.to_string_lossy(),
-                                                "name": hdr.name,
-                                                "purpose": hdr.purpose,
-                                            }));
-                                        }
-                                        Err(_) => {
-                                            sh.emit(json!({
-                                                "type": "file_progress",
-                                                "transfer_id": tid,
-                                                "direction": "recv",
-                                                "name": hdr.name,
-                                                "done": done,
-                                                "total": total,
-                                                "finished": true,
-                                                "ok": false,
-                                            }));
-                                        }
-                                    }
-                                }
-                            }
+                            receive_incoming_file(hdr, rx, fl, sh, dl_dir).await;
                         }
                         _ => {}
                     }
@@ -945,6 +862,8 @@ async fn run_once(
                     }
                     NetCmd::CancelTransfer(id) => {
                         file_link.cancels().cancel(id);
+                        let _ = shared.incoming_clip.fail(id, "已取消".into());
+                        shared.notify_paste_waiters(id, false);
                         let _ = write_msg(&mut ctl_tx, &ctl(Msg::FileCancel(pb::FileCancel { transfer_id: id }))).await;
                     }
                     NetCmd::RequestFiles { transfer_id, for_paste } => {
@@ -1188,12 +1107,18 @@ fn handle_control_msg(
             }));
         }
         Msg::FileOffer(o) => {
+            let top_paths = shared.register_remote_offer(&o);
             let files: Vec<_> = o
                 .files
                 .iter()
                 .map(|f| json!({ "name": f.name, "size": f.size, "path": f.path, "is_dir": f.is_dir }))
                 .collect();
-            shared.emit(json!({ "type": "file_offer", "transfer_id": o.transfer_id, "files": files }));
+            shared.emit(json!({
+                "type": "file_offer",
+                "transfer_id": o.transfer_id,
+                "files": files,
+                "top_paths": top_paths,
+            }));
         }
         Msg::FileRequest(req) => {
             if let Some(items) = shared.pending_offers.lock().unwrap().get(&req.transfer_id).cloned() {
@@ -1232,89 +1157,12 @@ fn handle_control_msg(
                 let token = fc.token;
                 tokio::spawn(async move {
                     let fl_cb = fl.clone();
-                    let on_file: nya_transport::filechan::OnFile = Arc::new(move |hdr, mut reader| {
+                    let on_file: nya_transport::filechan::OnFile = Arc::new(move |hdr, reader| {
                         let sh = sh.clone();
                         let fl_in = fl_cb.clone();
                         let dl_dir = dl_dir.clone();
                         tokio::spawn(async move {
-                            let purpose = pb::FilePurpose::try_from(hdr.purpose).unwrap_or(pb::FilePurpose::Save);
-                            let flag = fl_in.cancels().flag(hdr.transfer_id);
-                            let mut crx = files::Cancellable::new(&mut reader, flag);
-                            match purpose {
-                                pb::FilePurpose::ClipboardImage => {
-                                    if let Ok(bytes) = files::receive_to_vec(&mut crx, &hdr, files::MAX_IMAGE_BYTES).await {
-                                        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
-                                        sh.emit(json!({ "type": "clipboard_image", "dib_b64": b64 }));
-                                    }
-                                }
-                                pb::FilePurpose::Print => {
-                                    let print_dir = dl_dir.join("打印");
-                                    if let Ok(saved) = files::receive_to_dir(&mut crx, &hdr, &print_dir, |_| {}).await {
-                                        sh.emit(json!({
-                                            "type": "print_pdf",
-                                            "path": saved.to_string_lossy(),
-                                            "name": hdr.name,
-                                        }));
-                                    }
-                                }
-                                _ => {
-                                    let mut done: u64 = 0;
-                                    let total = hdr.size;
-                                    let tid = hdr.transfer_id;
-                                    let name = hdr.name.clone();
-                                    let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
-                                    let sh_p = sh.clone();
-                                    let res = files::receive_to_dir(&mut crx, &hdr, &dl_dir, |n| {
-                                        done = done.saturating_add(n);
-                                        if last_emit.elapsed() >= Duration::from_millis(120) {
-                                            last_emit = std::time::Instant::now();
-                                            sh_p.emit(json!({
-                                                "type": "file_progress",
-                                                "transfer_id": tid,
-                                                "direction": "recv",
-                                                "name": name,
-                                                "done": done,
-                                                "total": total,
-                                                "finished": false,
-                                                "ok": true,
-                                            }));
-                                        }
-                                    }).await;
-                                    match res {
-                                        Ok(saved) => {
-                                            sh.emit(json!({
-                                                "type": "file_progress",
-                                                "transfer_id": tid,
-                                                "direction": "recv",
-                                                "name": hdr.name,
-                                                "done": total,
-                                                "total": total,
-                                                "finished": true,
-                                                "ok": true,
-                                            }));
-                                            sh.emit(json!({
-                                                "type": "file_received",
-                                                "transfer_id": hdr.transfer_id,
-                                                "path": saved.to_string_lossy(),
-                                                "name": hdr.name,
-                                                "purpose": hdr.purpose,
-                                            }));
-                                        }
-                                        Err(_) => {
-                                            sh.emit(json!({
-                                                "type": "file_progress",
-                                                "transfer_id": tid,
-                                                "direction": "recv",
-                                                "name": hdr.name,
-                                                "done": done,
-                                                "total": total,
-                                                "finished": true,
-                                                "ok": false,
-                                            }));
-                                        }
-                                    }
-                                }
-                            }
+                            receive_incoming_file(hdr, reader, fl_in, sh, dl_dir).await;
                         });
                     });
                     if let Ok(ch) = nya_transport::filechan::connect(remote_addr, &id, server_fp, &token, on_file).await {
@@ -1325,6 +1173,14 @@ fn handle_control_msg(
         }
         Msg::FileCancel(c) => {
             file_link.cancels().cancel(c.transfer_id);
+            let _ = shared.incoming_clip.fail(c.transfer_id, "对方已取消".into());
+            shared.notify_paste_waiters(c.transfer_id, false);
+        }
+        Msg::FileResult(r) => {
+            if !r.ok {
+                let _ = shared.incoming_clip.fail(r.transfer_id, r.message);
+                shared.notify_paste_waiters(r.transfer_id, false);
+            }
         }
         Msg::FolderMountStatus(s) => {
             shared.emit(json!({
@@ -1338,5 +1194,151 @@ fn handle_control_msg(
             shared.emit(json!({ "type": "bye", "reason": b.reason }));
         }
         _ => {}
+    }
+}
+
+async fn receive_incoming_file<R: tokio::io::AsyncRead + Unpin>(
+    hdr: pb::FileHeader,
+    mut reader: R,
+    fl: Arc<files::FileLink>,
+    sh: Arc<Shared>,
+    dl_dir: PathBuf,
+) {
+    let purpose = pb::FilePurpose::try_from(hdr.purpose).unwrap_or(pb::FilePurpose::Save);
+    let flag = fl.cancels().flag(hdr.transfer_id);
+    let mut crx = files::Cancellable::new(&mut reader, flag);
+    match purpose {
+        pb::FilePurpose::ClipboardImage => {
+            if let Ok(bytes) = files::receive_to_vec(&mut crx, &hdr, files::MAX_IMAGE_BYTES).await {
+                let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+                sh.emit(json!({ "type": "clipboard_image", "dib_b64": b64 }));
+            }
+        }
+        pb::FilePurpose::Print => {
+            let print_dir = dl_dir.join("打印");
+            if let Ok(saved) = files::receive_to_dir(&mut crx, &hdr, &print_dir, |_| {}).await {
+                sh.emit(json!({
+                    "type": "print_pdf",
+                    "path": saved.to_string_lossy(),
+                    "name": hdr.name,
+                }));
+            }
+        }
+        pb::FilePurpose::Clipboard => {
+            let root = sh
+                .incoming_clip
+                .root(hdr.transfer_id)
+                .unwrap_or_else(|| Shared::paste_cache_dir().join(format!("{:016x}", hdr.transfer_id)));
+            let mut done: u64 = 0;
+            let total = hdr.size;
+            let tid = hdr.transfer_id;
+            let name = hdr.name.clone();
+            let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+            let sh_p = sh.clone();
+            let res = files::receive_to_tree(&mut crx, &hdr, &root, |n| {
+                done = done.saturating_add(n);
+                if last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = std::time::Instant::now();
+                    sh_p.emit(json!({
+                        "type": "file_progress",
+                        "transfer_id": tid,
+                        "direction": "recv",
+                        "name": name,
+                        "done": done,
+                        "total": total,
+                        "finished": false,
+                        "ok": true,
+                    }));
+                }
+            })
+            .await;
+            let file_ok = res.is_ok();
+            let outcome = sh
+                .incoming_clip
+                .file_done(tid, res.map(|_| ()).map_err(|e| format!("{e:#}")));
+            if let Some(outcome) = outcome {
+                let ok = outcome.is_ok();
+                sh.notify_paste_waiters(tid, ok);
+                sh.emit(json!({
+                    "type": "file_progress",
+                    "transfer_id": tid,
+                    "direction": "recv",
+                    "name": hdr.name,
+                    "done": if ok { total } else { done },
+                    "total": total,
+                    "finished": true,
+                    "ok": ok,
+                }));
+            } else if !file_ok {
+                sh.emit(json!({
+                    "type": "file_progress",
+                    "transfer_id": tid,
+                    "direction": "recv",
+                    "name": hdr.name,
+                    "done": done,
+                    "total": total,
+                    "finished": true,
+                    "ok": false,
+                }));
+            }
+        }
+        _ => {
+            let mut done: u64 = 0;
+            let total = hdr.size;
+            let tid = hdr.transfer_id;
+            let name = hdr.name.clone();
+            let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+            let sh_p = sh.clone();
+            let res = files::receive_to_dir(&mut crx, &hdr, &dl_dir, |n| {
+                done = done.saturating_add(n);
+                if last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = std::time::Instant::now();
+                    sh_p.emit(json!({
+                        "type": "file_progress",
+                        "transfer_id": tid,
+                        "direction": "recv",
+                        "name": name,
+                        "done": done,
+                        "total": total,
+                        "finished": false,
+                        "ok": true,
+                    }));
+                }
+            })
+            .await;
+            match res {
+                Ok(saved) => {
+                    sh.emit(json!({
+                        "type": "file_progress",
+                        "transfer_id": tid,
+                        "direction": "recv",
+                        "name": hdr.name,
+                        "done": total,
+                        "total": total,
+                        "finished": true,
+                        "ok": true,
+                    }));
+                    sh.emit(json!({
+                        "type": "file_received",
+                        "transfer_id": hdr.transfer_id,
+                        "path": saved.to_string_lossy(),
+                        "name": hdr.name,
+                        "purpose": hdr.purpose,
+                    }));
+                }
+                Err(_) => {
+                    sh.emit(json!({
+                        "type": "file_progress",
+                        "transfer_id": tid,
+                        "direction": "recv",
+                        "name": hdr.name,
+                        "done": done,
+                        "total": total,
+                        "finished": true,
+                        "ok": false,
+                    }));
+                }
+            }
+        }
     }
 }

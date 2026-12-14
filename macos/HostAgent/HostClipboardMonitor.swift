@@ -15,7 +15,6 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
 
     private var timer: DispatchSourceTimer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
-    private var suppressNext = false
 
     // Active promised offer state for `NSPasteboardItemDataProvider`
     private let promiseLock = NSLock()
@@ -43,7 +42,6 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
 
     func applyRemoteText(_ text: String) {
         DispatchQueue.main.async {
-            self.suppressNext = true
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
@@ -68,7 +66,6 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
             ), let dst = rep.bitmapData else { return }
             img.rgba.copyBytes(to: dst, count: img.rgba.count)
             guard let png = rep.representation(using: .png, properties: [:]) else { return }
-            self.suppressNext = true
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setData(png, forType: .png)
@@ -81,7 +78,6 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
         let urls = paths.map { URL(fileURLWithPath: $0) as NSURL }
         guard !urls.isEmpty else { return }
         DispatchQueue.main.async {
-            self.suppressNext = true
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects(urls)
@@ -109,7 +105,6 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
             }
             self.promiseLock.unlock()
 
-            self.suppressNext = true
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects(items)
@@ -137,7 +132,16 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
             promiseLock.unlock()
             if !ok { return }
         }
-        item.setData(url.dataRepresentation, forType: .fileURL)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        item.setString(url.absoluteString, forType: .fileURL)
+    }
+
+    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+        promiseLock.lock()
+        activeOfferId = 0
+        activeOfferFetched = false
+        itemUrlByItem.removeAll()
+        promiseLock.unlock()
     }
 
     // MARK: - Poll Local -> Remote
@@ -146,10 +150,6 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChangeCount else { return }
         lastChangeCount = pb.changeCount
-        if suppressNext {
-            suppressNext = false
-            return
-        }
 
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {

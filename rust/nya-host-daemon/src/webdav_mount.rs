@@ -286,8 +286,21 @@ async fn handle_propfind<W: AsyncWriteExt + Unpin>(
         return write_response(w, status_for_fs_error(stat_rep.error, "404 Not Found"), &[], b"").await;
     }
     let attr = stat_rep.attr.unwrap_or_default();
+    let quota = if attr.dir {
+        backend
+            .request(pb::FsRequest {
+                path: path.to_owned(),
+                op: Some(Op::Volume(pb::FsVolume {})),
+            })
+            .await
+            .ok()
+            .filter(|r| r.error == FsError::FsOk as i32 && r.total_bytes > 0)
+            .map(|r| (r.total_bytes.saturating_sub(r.free_bytes), r.free_bytes))
+    } else {
+        None
+    };
     let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">"#);
-    append_prop_response(&mut xml, path, &attr);
+    append_prop_response(&mut xml, path, &attr, quota);
 
     if attr.dir && depth != "0" {
         let list_rep = backend
@@ -304,7 +317,7 @@ async fn handle_propfind<W: AsyncWriteExt + Unpin>(
                 }
                 let child_path = format!("{base}/{}", entry.name);
                 let ca = entry.attr.unwrap_or_default();
-                append_prop_response(&mut xml, &child_path, &ca);
+                append_prop_response(&mut xml, &child_path, &ca, None);
             }
         }
     }
@@ -318,7 +331,7 @@ async fn handle_propfind<W: AsyncWriteExt + Unpin>(
     .await
 }
 
-fn append_prop_response(xml: &mut String, path: &str, attr: &pb::FsAttr) {
+fn append_prop_response(xml: &mut String, path: &str, attr: &pb::FsAttr, quota: Option<(u64, u64)>) {
     let mut href = encode_url_path(path);
     if attr.dir && !href.ends_with('/') {
         href.push('/');
@@ -326,8 +339,12 @@ fn append_prop_response(xml: &mut String, path: &str, attr: &pb::FsAttr) {
     let display_name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("NyaRemote");
     let res_type = if attr.dir { "<D:collection/>" } else { "" };
     let mtime_http = format_http_date(attr.mtime_us);
+    let quota_xml = match quota {
+        Some((used, avail)) => format!("<D:quota-used-bytes>{used}</D:quota-used-bytes><D:quota-available-bytes>{avail}</D:quota-available-bytes>"),
+        None => String::new(),
+    };
     xml.push_str(&format!(
-        "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:resourcetype>{res_type}</D:resourcetype><D:getcontentlength>{}</D:getcontentlength><D:getlastmodified>{mtime_http}</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+        "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:resourcetype>{res_type}</D:resourcetype><D:getcontentlength>{}</D:getcontentlength><D:getlastmodified>{mtime_http}</D:getlastmodified>{quota_xml}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
         xml_escape(display_name),
         attr.size
     ));

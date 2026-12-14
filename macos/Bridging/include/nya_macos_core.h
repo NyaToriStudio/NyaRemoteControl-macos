@@ -169,6 +169,7 @@ void nya_session_set_clipboard_image_dib(NyaSessionHandle *session, const uint8_
 void nya_session_offer_clipboard_files(NyaSessionHandle *session, const char *paths_json);
 void nya_session_send_files(NyaSessionHandle *session, const char *paths_json);
 void nya_session_request_clipboard_files(NyaSessionHandle *session, uint64_t transfer_id, bool for_paste);
+bool nya_session_fetch_clipboard_offer(NyaSessionHandle *session, uint64_t transfer_id, uint32_t timeout_ms);
 void nya_session_cancel_transfer(NyaSessionHandle *session, uint64_t transfer_id);
 void nya_session_take_control(NyaSessionHandle *session, bool kick);
 void nya_session_update_shared_folders(NyaSessionHandle *session, const char *folders_json);
