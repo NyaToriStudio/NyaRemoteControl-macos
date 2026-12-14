@@ -39,7 +39,8 @@ impl TransferHub {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
-        files::prune_cache(&dir);
+        let prune_dir = dir.clone();
+        std::thread::spawn(move || files::prune_cache(&prune_dir));
         dir
     }
 
@@ -114,7 +115,7 @@ impl TransferHub {
                 }
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(90), rx)
+        tokio::time::timeout(std::time::Duration::from_secs(3600), rx)
             .await
             .ok()
             .and_then(|r| r.ok())

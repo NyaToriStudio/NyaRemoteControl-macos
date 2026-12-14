@@ -169,6 +169,7 @@ pub struct Shared {
     pub shares: Mutex<Arc<nya_transport::folders::Shares>>,
     pub pending_offers: Mutex<HashMap<u64, Vec<nya_transport::files::Item>>>,
     pub incoming_clip: nya_transport::clipfiles::Incoming,
+    clip_progress: Mutex<HashMap<u64, (u64, u64, String)>>,
     paste_waiters: Mutex<HashMap<u64, Vec<std::sync::mpsc::Sender<bool>>>>,
     dgram_stats: Mutex<nya_transport::videodgram::DgramStats>,
     next_transfer_id: std::sync::atomic::AtomicU64,
@@ -267,7 +268,8 @@ impl Shared {
     pub fn paste_cache_dir() -> PathBuf {
         let dir = std::env::temp_dir().join("nyaremote-client-clipcache");
         let _ = std::fs::create_dir_all(&dir);
-        nya_transport::files::prune_cache(&dir);
+        let prune_dir = dir.clone();
+        std::thread::spawn(move || nya_transport::files::prune_cache(&prune_dir));
         dir
     }
 
@@ -276,6 +278,34 @@ impl Shared {
     pub fn register_remote_offer(&self, offer: &pb::FileOffer) -> Vec<String> {
         let cache = Self::paste_cache_dir();
         self.incoming_clip.register(offer, &cache);
+        let total_bytes: u64 = offer
+            .files
+            .iter()
+            .filter(|f| !f.is_dir)
+            .map(|f| f.size)
+            .sum();
+        let file_count = offer.files.iter().filter(|f| !f.is_dir).count();
+        let first_name = offer
+            .files
+            .iter()
+            .find(|f| !f.is_dir)
+            .or_else(|| offer.files.first())
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "文件".into());
+        let label = if file_count > 1 {
+            format!("{first_name} 等 {file_count} 个文件")
+        } else {
+            first_name
+        };
+        {
+            let mut prog = self.clip_progress.lock().unwrap();
+            if prog.len() >= 32 {
+                if let Some(oldest) = prog.keys().min().copied() {
+                    prog.remove(&oldest);
+                }
+            }
+            prog.insert(offer.transfer_id, (total_bytes, 0, label));
+        }
         let offer_root = cache.join(format!("{:016x}", offer.transfer_id));
         nya_transport::files::top_level(
             &offer_root,
@@ -292,6 +322,25 @@ impl Shared {
         .collect()
     }
 
+    pub fn clip_progress_add(&self, transfer_id: u64, delta: u64) -> (u64, u64) {
+        let mut prog = self.clip_progress.lock().unwrap();
+        if let Some(entry) = prog.get_mut(&transfer_id) {
+            entry.1 = entry.1.saturating_add(delta);
+            (entry.1, entry.0)
+        } else {
+            (delta, 0)
+        }
+    }
+
+    pub fn clip_progress_finish(&self, transfer_id: u64) -> (u64, u64, String) {
+        self.clip_progress
+            .lock()
+            .unwrap()
+            .remove(&transfer_id)
+            .map(|(total, done, label)| (done, total, label))
+            .unwrap_or_else(|| (0, 0, "文件".into()))
+    }
+
     /// Synchronously request and wait for a promised clipboard file offer when macOS actually pastes.
     pub fn fetch_clipboard_offer(&self, transfer_id: u64, timeout: Duration) -> bool {
         use nya_transport::clipfiles::Paste;
@@ -299,6 +348,19 @@ impl Shared {
             Paste::Ready(_) => return true,
             Paste::Failed(_) | Paste::Unknown => return false,
             Paste::Request => {
+                if let Some(entry) = self.clip_progress.lock().unwrap().get_mut(&transfer_id) {
+                    entry.1 = 0;
+                    self.emit(json!({
+                        "type": "file_progress",
+                        "transfer_id": transfer_id,
+                        "direction": "recv",
+                        "name": entry.2,
+                        "done": 0,
+                        "total": entry.0,
+                        "finished": false,
+                        "ok": true,
+                    }));
+                }
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.paste_waiters
                     .lock()
@@ -386,6 +448,7 @@ impl Session {
             shares: Mutex::new(Arc::new(initial_shares)),
             pending_offers: Mutex::new(HashMap::new()),
             incoming_clip: nya_transport::clipfiles::Incoming::default(),
+            clip_progress: Mutex::new(HashMap::new()),
             paste_waiters: Mutex::new(HashMap::new()),
             dgram_stats: Mutex::new(nya_transport::videodgram::DgramStats::default()),
             next_transfer_id: std::sync::atomic::AtomicU64::new(1),

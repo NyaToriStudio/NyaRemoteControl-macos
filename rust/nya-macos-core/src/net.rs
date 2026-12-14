@@ -862,7 +862,19 @@ async fn run_once(
                     }
                     NetCmd::CancelTransfer(id) => {
                         file_link.cancels().cancel(id);
-                        let _ = shared.incoming_clip.fail(id, "已取消".into());
+                        if shared.incoming_clip.fail(id, "已取消".into()).is_some() {
+                            let (done, total, label) = shared.clip_progress_finish(id);
+                            shared.emit(json!({
+                                "type": "file_progress",
+                                "transfer_id": id,
+                                "direction": "recv",
+                                "name": label,
+                                "done": done,
+                                "total": total,
+                                "finished": true,
+                                "ok": false,
+                            }));
+                        }
                         shared.notify_paste_waiters(id, false);
                         let _ = write_msg(&mut ctl_tx, &ctl(Msg::FileCancel(pb::FileCancel { transfer_id: id }))).await;
                     }
@@ -952,21 +964,34 @@ async fn run_once(
                         });
                     }
                     NetCmd::OfferFiles(paths) => {
-                        let items = files::expand(&paths);
-                        if !items.is_empty() {
-                            let tid = shared.alloc_transfer_id();
-                            let entries = items
-                                .iter()
-                                .map(|i| pb::FileEntry {
-                                    name: i.abs.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-                                    size: i.size,
-                                    path: i.rel.clone(),
-                                    is_dir: i.is_dir,
-                                })
-                                .collect();
-                            shared.pending_offers.lock().unwrap().insert(tid, items);
-                            let _ = write_msg(&mut ctl_tx, &ctl(Msg::FileOffer(pb::FileOffer { transfer_id: tid, files: entries }))).await;
-                        }
+                        let sh = shared.clone();
+                        tokio::spawn(async move {
+                            let items = tokio::task::spawn_blocking(move || files::expand(&paths))
+                                .await
+                                .unwrap_or_default();
+                            if !items.is_empty() {
+                                let tid = sh.alloc_transfer_id();
+                                let entries = items
+                                    .iter()
+                                    .map(|i| pb::FileEntry {
+                                        name: i.abs.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                                        size: i.size,
+                                        path: i.rel.clone(),
+                                        is_dir: i.is_dir,
+                                    })
+                                    .collect();
+                                {
+                                    let mut offers = sh.pending_offers.lock().unwrap();
+                                    if offers.len() >= 16 {
+                                        if let Some(oldest) = offers.keys().min().copied() {
+                                            offers.remove(&oldest);
+                                        }
+                                    }
+                                    offers.insert(tid, items);
+                                }
+                                sh.control(Msg::FileOffer(pb::FileOffer { transfer_id: tid, files: entries }));
+                            }
+                        });
                     }
                 }
             }
@@ -1123,6 +1148,7 @@ fn handle_control_msg(
         Msg::FileRequest(req) => {
             if let Some(items) = shared.pending_offers.lock().unwrap().get(&req.transfer_id).cloned() {
                 let fl = file_link.clone();
+                let sh = shared.clone();
                 let tid = req.transfer_id;
                 let purpose = if req.purpose == pb::FilePurpose::Clipboard as i32 {
                     pb::FilePurpose::Clipboard as i32
@@ -1132,19 +1158,69 @@ fn handle_control_msg(
                 tokio::spawn(async move {
                     let file_items: Vec<_> = items.into_iter().filter(|i| !i.is_dir).collect();
                     let count = file_items.len() as u32;
+                    let total: u64 = file_items.iter().map(|i| i.size).sum();
+                    let mut done: u64 = 0;
+                    let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+                    let mut last_name = String::from("文件");
+                    let mut failed_err: Option<String> = None;
+
                     for (idx, item) in file_items.into_iter().enumerate() {
                         let name = item.abs.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                        last_name = name.clone();
                         let hdr = pb::FileHeader {
                             transfer_id: tid,
-                            name,
+                            name: name.clone(),
                             size: item.size,
                             purpose,
                             index: idx as u32,
                             count,
                             path: item.rel,
                         };
-                        let _ = fl.send_file(hdr, &item.abs, None, |_| {}).await;
+                        let sh_p = sh.clone();
+                        let name_p = name.clone();
+                        if let Err(e) = fl
+                            .send_file(hdr, &item.abs, None, |n| {
+                                done = done.saturating_add(n);
+                                if last_emit.elapsed() >= Duration::from_millis(120) {
+                                    last_emit = std::time::Instant::now();
+                                    sh_p.emit(json!({
+                                        "type": "file_progress",
+                                        "transfer_id": tid,
+                                        "direction": "send",
+                                        "name": name_p,
+                                        "done": done,
+                                        "total": total,
+                                        "finished": false,
+                                        "ok": true,
+                                    }));
+                                }
+                            })
+                            .await
+                        {
+                            failed_err = Some(format!("{e:#}"));
+                            break;
+                        }
                     }
+
+                    let ok = failed_err.is_none();
+                    if let Some(msg) = failed_err {
+                        sh.control(Msg::FileResult(pb::FileResult {
+                            transfer_id: tid,
+                            ok: false,
+                            message: msg,
+                            saved_to: String::new(),
+                        }));
+                    }
+                    sh.emit(json!({
+                        "type": "file_progress",
+                        "transfer_id": tid,
+                        "direction": "send",
+                        "name": last_name,
+                        "done": if ok { total } else { done },
+                        "total": total,
+                        "finished": true,
+                        "ok": ok,
+                    }));
                 });
             }
         }
@@ -1229,14 +1305,12 @@ async fn receive_incoming_file<R: tokio::io::AsyncRead + Unpin>(
                 .incoming_clip
                 .root(hdr.transfer_id)
                 .unwrap_or_else(|| Shared::paste_cache_dir().join(format!("{:016x}", hdr.transfer_id)));
-            let mut done: u64 = 0;
-            let total = hdr.size;
             let tid = hdr.transfer_id;
             let name = hdr.name.clone();
             let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
             let sh_p = sh.clone();
             let res = files::receive_to_tree(&mut crx, &hdr, &root, |n| {
-                done = done.saturating_add(n);
+                let (done, total) = sh_p.clip_progress_add(tid, n);
                 if last_emit.elapsed() >= Duration::from_millis(120) {
                     last_emit = std::time::Instant::now();
                     sh_p.emit(json!({
@@ -1245,7 +1319,7 @@ async fn receive_incoming_file<R: tokio::io::AsyncRead + Unpin>(
                         "direction": "recv",
                         "name": name,
                         "done": done,
-                        "total": total,
+                        "total": if total > 0 { total } else { hdr.size },
                         "finished": false,
                         "ok": true,
                     }));
@@ -1258,25 +1332,28 @@ async fn receive_incoming_file<R: tokio::io::AsyncRead + Unpin>(
                 .file_done(tid, res.map(|_| ()).map_err(|e| format!("{e:#}")));
             if let Some(outcome) = outcome {
                 let ok = outcome.is_ok();
+                let (done, total, label) = sh.clip_progress_finish(tid);
+                let final_total = if total > 0 { total } else { hdr.size };
                 sh.notify_paste_waiters(tid, ok);
                 sh.emit(json!({
                     "type": "file_progress",
                     "transfer_id": tid,
                     "direction": "recv",
-                    "name": hdr.name,
-                    "done": if ok { total } else { done },
-                    "total": total,
+                    "name": label,
+                    "done": if ok { final_total } else { done },
+                    "total": final_total,
                     "finished": true,
                     "ok": ok,
                 }));
             } else if !file_ok {
+                let (done, total, label) = sh.clip_progress_finish(tid);
                 sh.emit(json!({
                     "type": "file_progress",
                     "transfer_id": tid,
                     "direction": "recv",
-                    "name": hdr.name,
+                    "name": label,
                     "done": done,
-                    "total": total,
+                    "total": if total > 0 { total } else { hdr.size },
                     "finished": true,
                     "ok": false,
                 }));

@@ -483,7 +483,7 @@ clipboard.onFetchPromisedOffer = { tid in
         pasteSemaphores[tid] = (sem, resPtr)
     }
     bridge.sendPasteRequest(transferId: tid)
-    let waited = sem.wait(timeout: .now() + .seconds(90))
+    let waited = sem.wait(timeout: .now() + .seconds(3600))
     if waited == .timedOut {
         _ = pasteWaitLock.withLock { pasteSemaphores.removeValue(forKey: tid) }
         return false
