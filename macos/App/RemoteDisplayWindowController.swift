@@ -49,12 +49,15 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     private let rootView: RemoteInputContainerView
     private let keyboardGrabber = KeyboardGrabber()
 
-    // Collapsed top pill (auto-hide mode)
-    private let pillView: NSVisualEffectView
-    private let pillButton: NSButton
+    // Collapsed top handle (fullscreen auto-hide mode; draggable horizontally)
+    private let pillView: DraggableTopHandleView
 
-    // Expanded HUD toolbar
+    // Expanded HUD toolbar (fullscreen) & Titlebar accessory (windowed mode)
     private let toolbarView: NSVisualEffectView
+    private let toolbarStack: NSStackView
+    private let hostBadgeDivider: NSView
+    private let titlebarAccessory: NSTitlebarAccessoryViewController
+    private let titlebarContainer: NSView
     private let hostBadgeLabel: NSTextField
     private let displayMenuBtn: NSButton
     private let pictureMenuBtn: NSButton
@@ -63,6 +66,9 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     private let inputMenuBtn: NSButton
     private let moreMenuBtn: NSButton
     private let disconnectBtn: NSButton
+    private var pillCenterXConstraint: NSLayoutConstraint?
+    private var toolbarCenterXConstraint: NSLayoutConstraint?
+    private var toolbarStackConstraints: [NSLayoutConstraint] = []
 
     // Floating Stats HUD (top-left, toggled via Ctrl+Option+Shift+S)
     private let statsHudView: NSVisualEffectView
@@ -96,6 +102,9 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     }
 
     private var toolbarPinned: Bool = false
+    private var toolbarHidden: Bool = false
+    private var toolbarOffsetX: CGFloat = 0
+    private var isInFullscreen: Bool = false
     private var isMenuOpen: Bool = false
     private var collapseTimer: Timer?
     private var rawCursorShapes: [UInt32: RawCursorShape] = [:]
@@ -211,25 +220,11 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 
         let darkAppearance = NSAppearance(named: .darkAqua)
 
-        // Collapsed top-center pill
-        self.pillView = NSVisualEffectView()
+        // Collapsed top-edge draggable handle (fullscreen only)
+        self.pillView = DraggableTopHandleView(title: "▾ \(hostTitle)")
         self.pillView.translatesAutoresizingMaskIntoConstraints = false
-        self.pillView.material = .hudWindow
-        self.pillView.blendingMode = .withinWindow
-        self.pillView.state = .active
-        self.pillView.appearance = darkAppearance
-        self.pillView.wantsLayer = true
-        self.pillView.layer?.cornerRadius = 11
-        self.pillView.layer?.borderWidth = 0.5
-        self.pillView.layer?.borderColor = NSColor(white: 1.0, alpha: 0.18).cgColor
 
-        self.pillButton = NSButton(title: "▾ \(hostTitle)", target: nil, action: nil)
-        self.pillButton.translatesAutoresizingMaskIntoConstraints = false
-        self.pillButton.isBordered = false
-        self.pillButton.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        self.pillButton.contentTintColor = .white
-
-        // Expanded dark HUD toolbar
+        // Expanded dark HUD toolbar (fullscreen) & titlebar accessory (windowed)
         self.toolbarView = NSVisualEffectView()
         self.toolbarView.translatesAutoresizingMaskIntoConstraints = false
         self.toolbarView.material = .hudWindow
@@ -244,6 +239,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.hostBadgeLabel = NSTextField(labelWithString: hostTitle)
         self.hostBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
         self.hostBadgeLabel.textColor = .white
+        self.hostBadgeDivider = Self.makeDivider()
 
         self.displayMenuBtn = Self.makeHudButton("显示器 ▾")
         self.pictureMenuBtn = Self.makeHudButton("画面 ▾")
@@ -253,6 +249,30 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.moreMenuBtn = Self.makeHudButton("⋯")
         self.disconnectBtn = Self.makeHudButton("断开")
         self.disconnectBtn.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.42, alpha: 1.0)
+
+        let stack = NSStackView(views: [
+            self.hostBadgeLabel,
+            self.hostBadgeDivider,
+            self.displayMenuBtn,
+            self.pictureMenuBtn,
+            self.soundBtn,
+            self.micBtn,
+            self.inputMenuBtn,
+            self.moreMenuBtn,
+            Self.makeDivider(),
+            self.disconnectBtn,
+        ])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        self.toolbarStack = stack
+
+        self.titlebarContainer = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 28))
+        self.titlebarAccessory = NSTitlebarAccessoryViewController()
+        self.titlebarAccessory.view = self.titlebarContainer
+        self.titlebarAccessory.layoutAttribute = .right
 
         // Floating Stats HUD (top-left)
         self.statsHudView = NSVisualEffectView()
@@ -349,8 +369,6 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         win.delegate = self
 
         // Wire button targets/actions
-        self.pillButton.target = self
-        self.pillButton.action = #selector(pillClicked)
         self.displayMenuBtn.target = self
         self.displayMenuBtn.action = #selector(showDisplayMenu)
         self.pictureMenuBtn.target = self
@@ -372,50 +390,40 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.transferCancelBtn.target = self
         self.transferCancelBtn.action = #selector(cancelActiveTransfer)
 
-        // Assemble collapsed pill
-        pillView.addSubview(pillButton)
-        NSLayoutConstraint.activate([
-            pillButton.leadingAnchor.constraint(equalTo: pillView.leadingAnchor, constant: 12),
-            pillButton.trailingAnchor.constraint(equalTo: pillView.trailingAnchor, constant: -12),
-            pillButton.topAnchor.constraint(equalTo: pillView.topAnchor, constant: 3),
-            pillButton.bottomAnchor.constraint(equalTo: pillView.bottomAnchor, constant: -3),
-        ])
+        // Assemble collapsed top-edge handle (fullscreen only)
         root.addSubview(pillView)
+        let pillCX = pillView.centerXAnchor.constraint(equalTo: root.centerXAnchor, constant: 0)
+        self.pillCenterXConstraint = pillCX
         NSLayoutConstraint.activate([
-            pillView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            pillView.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
-            pillView.heightAnchor.constraint(equalToConstant: 24),
+            pillCX,
+            pillView.topAnchor.constraint(equalTo: root.topAnchor),
+            pillView.heightAnchor.constraint(equalToConstant: 18),
         ])
+        pillView.onClick = { [weak self] in
+            self?.pillClicked()
+        }
+        pillView.onHoverExpand = { [weak self] in
+            guard let self, self.isInFullscreen, !self.toolbarPinned, !self.relativeMouse, !self.toolbarHidden else { return }
+            self.collapseTimer?.invalidate()
+            self.setToolbarExpanded(true, animated: true)
+        }
+        pillView.onDragOffsetDelta = { [weak self] dx in
+            guard let self else { return }
+            self.toolbarOffsetX += dx
+            self.clampToolbarOffset()
+        }
+        pillView.onDragEnded = { [weak self] in
+            guard let self else { return }
+            UserDefaults.standard.set(Double(self.toolbarOffsetX), forKey: "nya.toolbarOffsetX")
+        }
 
-        // Assemble expanded toolbar
-        let stack = NSStackView(views: [
-            hostBadgeLabel,
-            Self.makeDivider(),
-            displayMenuBtn,
-            pictureMenuBtn,
-            soundBtn,
-            micBtn,
-            inputMenuBtn,
-            moreMenuBtn,
-            Self.makeDivider(),
-            disconnectBtn,
-        ])
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
-        toolbarView.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: toolbarView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: toolbarView.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: toolbarView.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: toolbarView.bottomAnchor),
-        ])
+        // Assemble expanded HUD toolbar (fullscreen only)
         root.addSubview(toolbarView)
+        let barCX = toolbarView.centerXAnchor.constraint(equalTo: root.centerXAnchor, constant: 0)
+        self.toolbarCenterXConstraint = barCX
         NSLayoutConstraint.activate([
-            toolbarView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            toolbarView.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
+            barCX,
+            toolbarView.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
             toolbarView.heightAnchor.constraint(equalToConstant: 36),
         ])
 
@@ -499,15 +507,15 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         // Restore persisted local UI preferences
         let defaults = UserDefaults.standard
         self.toolbarPinned = defaults.bool(forKey: "nya.toolbarPinned")
+        self.toolbarHidden = defaults.bool(forKey: "nya.toolbarHidden")
+        self.toolbarOffsetX = CGFloat(defaults.double(forKey: "nya.toolbarOffsetX"))
         self.invertScroll = defaults.bool(forKey: "nya.invertScroll")
         self.localImeEnabled = defaults.bool(forKey: "nya.localImeEnabled")
         self.rootView.localImeEnabled = self.localImeEnabled
 
-        // Start expanded for 3 seconds (or stay expanded if pinned).
-        setToolbarExpanded(true, animated: false)
-        if !self.toolbarPinned {
-            scheduleAutoCollapse(delay: 3.0)
-        }
+        // In windowed mode, host toolbar controls in the native window titlebar (zero video overlap).
+        // Fullscreen mode switches automatically to the top-edge draggable HUD handle + toolbar.
+        attachToolbarStack(toTitlebar: true)
         refreshButtonStates()
 
         // Wire input handlers
@@ -578,49 +586,130 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         return v
     }
 
-    // MARK: - Auto-Hide Pill & Toolbar Visibility
+    // MARK: - Titlebar (Windowed) & Auto-Hide Top Handle (Fullscreen)
+
+    private func attachToolbarStack(toTitlebar: Bool) {
+        NSLayoutConstraint.deactivate(toolbarStackConstraints)
+        toolbarStackConstraints.removeAll()
+        toolbarStack.removeFromSuperview()
+        collapseTimer?.invalidate()
+        pillView.cancelHover()
+
+        if toTitlebar {
+            hostBadgeLabel.isHidden = true
+            hostBadgeDivider.isHidden = true
+            toolbarStack.spacing = 4
+            toolbarStack.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 2, right: 8)
+            titlebarContainer.addSubview(toolbarStack)
+            toolbarStackConstraints = [
+                toolbarStack.leadingAnchor.constraint(equalTo: titlebarContainer.leadingAnchor),
+                toolbarStack.trailingAnchor.constraint(equalTo: titlebarContainer.trailingAnchor),
+                toolbarStack.centerYAnchor.constraint(equalTo: titlebarContainer.centerYAnchor),
+            ]
+            NSLayoutConstraint.activate(toolbarStackConstraints)
+            updateTitlebarAccessorySize()
+            if let win = window, !win.titlebarAccessoryViewControllers.contains(titlebarAccessory) {
+                win.addTitlebarAccessoryViewController(titlebarAccessory)
+            }
+            pillView.isHidden = true
+            toolbarView.isHidden = true
+        } else {
+            if let win = window, let idx = win.titlebarAccessoryViewControllers.firstIndex(of: titlebarAccessory) {
+                win.removeTitlebarAccessoryViewController(at: idx)
+            }
+            hostBadgeLabel.isHidden = false
+            hostBadgeDivider.isHidden = false
+            toolbarStack.spacing = 6
+            toolbarStack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+            toolbarView.addSubview(toolbarStack)
+            toolbarStackConstraints = [
+                toolbarStack.leadingAnchor.constraint(equalTo: toolbarView.leadingAnchor),
+                toolbarStack.trailingAnchor.constraint(equalTo: toolbarView.trailingAnchor),
+                toolbarStack.topAnchor.constraint(equalTo: toolbarView.topAnchor),
+                toolbarStack.bottomAnchor.constraint(equalTo: toolbarView.bottomAnchor),
+            ]
+            NSLayoutConstraint.activate(toolbarStackConstraints)
+            clampToolbarOffset()
+            if toolbarPinned {
+                setToolbarExpanded(true, animated: false)
+            } else if toolbarHidden {
+                setToolbarExpanded(false, animated: false)
+            } else {
+                setToolbarExpanded(false, animated: false)
+            }
+        }
+    }
+
+    private func updateTitlebarAccessorySize() {
+        guard !isInFullscreen else { return }
+        toolbarStack.layoutSubtreeIfNeeded()
+        let fit = toolbarStack.fittingSize
+        let w = max(280, ceil(fit.width))
+        if abs(titlebarContainer.frame.width - w) > 0.5 {
+            titlebarContainer.frame.size = NSSize(width: w, height: 28)
+        }
+    }
+
+    private func clampToolbarOffset() {
+        let w = rootView.bounds.width
+        guard w > 0 else { return }
+        let pillHalf = max(pillView.fittingSize.width, 60) / 2.0
+        let maxPill = max(0, w / 2.0 - pillHalf - 8)
+        toolbarOffsetX = min(max(toolbarOffsetX, -maxPill), maxPill)
+        pillCenterXConstraint?.constant = toolbarOffsetX
+
+        let barHalf = max(toolbarView.fittingSize.width, 200) / 2.0
+        let maxBar = max(0, w / 2.0 - barHalf - 8)
+        toolbarCenterXConstraint?.constant = min(max(toolbarOffsetX, -maxBar), maxBar)
+    }
 
     private func handleTopEdgeHover(pointInRoot pt: NSPoint) {
-        guard !toolbarPinned, !relativeMouse else { return }
-        let h = rootView.bounds.height
-        let nearTop = pt.y >= h - 46
-        let overToolbar = !toolbarView.isHidden && toolbarView.frame.insetBy(dx: -16, dy: -16).contains(pt)
-        let overPill = !pillView.isHidden && pillView.frame.insetBy(dx: -20, dy: -12).contains(pt)
-
-        if overPill || (nearTop && toolbarView.isHidden && abs(pt.x - rootView.bounds.midX) < 180) {
+        // Only manage collapse of an already-expanded fullscreen HUD toolbar.
+        // Expansion from the collapsed handle is strictly driven by clicking or
+        // dwelling (0.25s) directly on `pillView` with no mouse button held.
+        guard isInFullscreen, !toolbarPinned, !relativeMouse else { return }
+        guard !toolbarView.isHidden else { return }
+        let overToolbar = toolbarView.frame.insetBy(dx: -10, dy: -10).contains(pt)
+        if overToolbar || isMenuOpen {
             collapseTimer?.invalidate()
-            setToolbarExpanded(true, animated: true)
-        } else if !toolbarView.isHidden && !overToolbar && !isMenuOpen {
-            scheduleAutoCollapse(delay: 0.7)
-        } else if overToolbar {
-            collapseTimer?.invalidate()
+        } else {
+            scheduleAutoCollapse(delay: 0.45)
         }
     }
 
     private func scheduleAutoCollapse(delay: TimeInterval) {
         collapseTimer?.invalidate()
-        guard !toolbarPinned, !isMenuOpen else { return }
+        guard isInFullscreen, !toolbarPinned, !isMenuOpen else { return }
         collapseTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            guard let self, !self.toolbarPinned, !self.isMenuOpen else { return }
+            guard let self, self.isInFullscreen, !self.toolbarPinned, !self.isMenuOpen else { return }
             self.setToolbarExpanded(false, animated: true)
         }
     }
 
     private func setToolbarExpanded(_ expanded: Bool, animated: Bool) {
         DispatchQueue.main.async {
+            guard self.isInFullscreen else {
+                self.toolbarView.isHidden = true
+                self.pillView.isHidden = true
+                return
+            }
+            self.clampToolbarOffset()
             if expanded {
+                self.pillView.cancelHover()
                 self.toolbarView.isHidden = false
                 self.pillView.isHidden = true
             } else {
                 self.toolbarView.isHidden = true
-                self.pillView.isHidden = false
+                self.pillView.isHidden = self.toolbarHidden
             }
             if animated {
-                let target = expanded ? self.toolbarView : self.pillView
-                target.alphaValue = 0.0
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.14
-                    target.animator().alphaValue = 1.0
+                let target: NSView? = expanded ? self.toolbarView : (self.toolbarHidden ? nil : self.pillView)
+                if let target {
+                    target.alphaValue = 0.0
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0.14
+                        target.animator().alphaValue = 1.0
+                    }
                 }
             } else {
                 self.toolbarView.alphaValue = 1.0
@@ -630,18 +719,42 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     }
 
     @objc private func pillClicked() {
+        guard isInFullscreen else { return }
         collapseTimer?.invalidate()
         setToolbarExpanded(true, animated: true)
     }
 
     func toggleToolbarPin() {
-        toolbarPinned.toggle()
-        UserDefaults.standard.set(toolbarPinned, forKey: "nya.toolbarPinned")
-        if toolbarPinned {
+        if !isInFullscreen {
+            toolbarPinned.toggle()
+            UserDefaults.standard.set(toolbarPinned, forKey: "nya.toolbarPinned")
+            return
+        }
+        // In fullscreen (including when the top handle is completely hidden),
+        // Ctrl+Option+Shift+T toggles between pinned-open and collapsed/hidden.
+        if !toolbarView.isHidden && toolbarPinned {
+            toolbarPinned = false
+            UserDefaults.standard.set(false, forKey: "nya.toolbarPinned")
+            setToolbarExpanded(false, animated: true)
+        } else {
+            toolbarPinned = true
+            UserDefaults.standard.set(true, forKey: "nya.toolbarPinned")
             collapseTimer?.invalidate()
             setToolbarExpanded(true, animated: true)
-        } else {
-            scheduleAutoCollapse(delay: 0.5)
+        }
+    }
+
+    @objc private func menuToggleToolbarHidden() {
+        toolbarHidden.toggle()
+        UserDefaults.standard.set(toolbarHidden, forKey: "nya.toolbarHidden")
+        if toolbarHidden {
+            toolbarPinned = false
+            UserDefaults.standard.set(false, forKey: "nya.toolbarPinned")
+            if isInFullscreen {
+                setToolbarExpanded(false, animated: true)
+            }
+        } else if isInFullscreen && toolbarView.isHidden {
+            setToolbarExpanded(false, animated: true)
         }
     }
 
@@ -851,11 +964,14 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             let rttStr = self.stats.rttMs > 0 ? String(format: "%.0fms", self.stats.rttMs) : "--ms"
             let path = self.activePathShort.isEmpty ? self.activeTransport.uppercased() : self.activePathShort
             self.hostBadgeLabel.stringValue = "\(self.hostTitle) · \(path) · \(rttStr)"
-            self.pillButton.title = "▾ \(self.hostTitle) · \(path) · \(rttStr)"
+            self.pillView.title = "▾ \(self.hostTitle)"
             if let win = self.window {
                 win.title = self.slot == 0
-                    ? "\(self.hostTitle) — \(path)"
-                    : "\(self.hostTitle) [显示器 \(self.slot + 1)] — \(path)"
+                    ? "\(self.hostTitle) · \(path) · \(rttStr)"
+                    : "\(self.hostTitle) [显示器 \(self.slot + 1)] · \(path) · \(rttStr)"
+            }
+            if self.isInFullscreen {
+                self.clampToolbarOffset()
             }
         }
         refreshStatsHud()
@@ -919,6 +1035,11 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             self.displayMenuBtn.contentTintColor = privActive
                 ? NSColor(calibratedRed: 0.55, green: 0.78, blue: 1.0, alpha: 1.0)
                 : nil
+            if self.isInFullscreen {
+                self.clampToolbarOffset()
+            } else {
+                self.updateTitlebarAccessorySize()
+            }
         }
     }
 
@@ -1447,13 +1568,22 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         menu.addItem(statsItem)
 
         let pinItem = NSMenuItem(
-            title: "固定顶部工具条  ⌃⌥⇧T",
+            title: "全屏固定顶部工具条  ⌃⌥⇧T",
             action: #selector(menuTogglePin),
             keyEquivalent: ""
         )
         pinItem.target = self
         pinItem.state = toolbarPinned ? .on : .off
         menu.addItem(pinItem)
+
+        let hideHandleItem = NSMenuItem(
+            title: "全屏隐藏顶部把手（用 ⌃⌥⇧T 呼出）",
+            action: #selector(menuToggleToolbarHidden),
+            keyEquivalent: ""
+        )
+        hideHandleItem.target = self
+        hideHandleItem.state = toolbarHidden ? .on : .off
+        menu.addItem(hideHandleItem)
 
         let fsItem = NSMenuItem(title: "切换全屏  ⌃⌥⇧F", action: #selector(toggleFullscreen), keyEquivalent: "")
         fsItem.target = self
@@ -1747,6 +1877,27 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         let (w, h) = currentBackingPixelSize()
         onWindowBackingSizeChanged?(w, h)
         refreshCursorScaleIfNeeded()
+        if isInFullscreen {
+            clampToolbarOffset()
+        }
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        isInFullscreen = true
+        attachToolbarStack(toTitlebar: false)
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        clampToolbarOffset()
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        isInFullscreen = false
+        attachToolbarStack(toTitlebar: true)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        updateTitlebarAccessorySize()
     }
 
     func windowDidChangeBackingProperties(_ notification: Notification) {
@@ -1955,5 +2106,121 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
             return true
         }
         return false
+    }
+}
+
+/// Slim top-edge handle shown in fullscreen when the HUD toolbar is collapsed.
+/// Supports horizontal dragging along the top edge, click-to-expand, and
+/// 0.25s dwell-to-expand (only when no mouse button is held down).
+final class DraggableTopHandleView: NSVisualEffectView {
+    private let label: NSTextField
+    private var dwellTimer: Timer?
+    private var dragStartScreenX: CGFloat = 0
+    private var didDrag = false
+    private var isDragging = false
+
+    var onClick: (() -> Void)?
+    var onHoverExpand: (() -> Void)?
+    var onDragOffsetDelta: ((CGFloat) -> Void)?
+    var onDragEnded: (() -> Void)?
+
+    var title: String {
+        get { label.stringValue }
+        set { label.stringValue = newValue }
+    }
+
+    init(title: String) {
+        self.label = NSTextField(labelWithString: title)
+        super.init(frame: .zero)
+        material = .hudWindow
+        blendingMode = .withinWindow
+        state = .active
+        appearance = NSAppearance(named: .darkAqua)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        layer?.borderWidth = 0.5
+        layer?.borderColor = NSColor(white: 1.0, alpha: 0.16).cgColor
+
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        label.textColor = NSColor(white: 0.88, alpha: 1.0)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func cancelHover() {
+        dwellTimer?.invalidate()
+        dwellTimer = nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        guard !isDragging, NSEvent.pressedMouseButtons == 0 else { return }
+        dwellTimer?.invalidate()
+        dwellTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
+            guard let self, !self.isDragging, NSEvent.pressedMouseButtons == 0 else { return }
+            self.onHoverExpand?()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        cancelHover()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        cancelHover()
+        dragStartScreenX = NSEvent.mouseLocation.x
+        didDrag = false
+        isDragging = true
+        NSCursor.closedHand.push()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        let nowX = NSEvent.mouseLocation.x
+        let dx = nowX - dragStartScreenX
+        if !didDrag && abs(dx) >= 3 {
+            didDrag = true
+        }
+        if didDrag {
+            dragStartScreenX = nowX
+            onDragOffsetDelta?(dx)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        NSCursor.pop()
+        let wasDrag = didDrag
+        isDragging = false
+        didDrag = false
+        if wasDrag {
+            onDragEnded?()
+        } else {
+            onClick?()
+        }
     }
 }
