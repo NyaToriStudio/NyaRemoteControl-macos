@@ -4,36 +4,107 @@ import AudioToolbox
 import NyaMacCore
 
 /// Low-latency audio playback & microphone capture using AVAudioEngine +
-/// our verified 10 ms (480-frame) `OpusCodec` (Apple AudioToolbox).
+/// pull-mode `AVAudioSourceNode` backed by the Rust `nya-jitter` adaptive
+/// jitter buffer (20–80 ms depth, ±0.5% clock-drift resampling, anti-click
+/// micro-fades, and soft-limiting) + 10 ms (480-frame) `OpusCodec`.
 final class AudioEngine {
     private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private var sourceNode: AVAudioSourceNode!
     private let codec = OpusCodec()
+    private let jitter = NyaAudioJitterBuffer()
     private var isPlaying = false
     private var micActive = false
     private var micEncoder: AVAudioConverter?
-    private let lock = NSLock()
-    private var scheduledBuffers = 0
+    private let decodeLock = NSLock()
+    private var lastSeq: UInt32?
     private var loggedFirstAudio = false
+    private var configObserver: NSObjectProtocol?
 
-    /// Mute / unmute remote audio playback.
-    var isMuted: Bool = false {
-        didSet {
-            playerNode.volume = isMuted ? 0.0 : 1.0
-        }
+    /// Mute / unmute remote audio playback (read atomically on render thread via lock-free Bool).
+    private var _isMuted: Bool = false
+    var isMuted: Bool {
+        get { _isMuted }
+        set { _isMuted = newValue }
     }
 
     init() {
-        engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: codec.pcmFormat)
-        playerNode.volume = 1.0
+        let fmt = codec.pcmFormat
+        sourceNode = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let nFrames = Int(frameCount)
+            guard abl.count >= 2,
+                  let outL = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                  let outR = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                return noErr
+            }
+            guard let self else {
+                memset(outL, 0, nFrames * MemoryLayout<Float>.size)
+                memset(outR, 0, nFrames * MemoryLayout<Float>.size)
+                return noErr
+            }
+
+            let pulled = Int(self.jitter.pullPlanar(
+                maxFrames: frameCount,
+                deviceQueued: 0,
+                outLeft: outL,
+                outRight: outR
+            ))
+
+            if self._isMuted {
+                memset(outL, 0, nFrames * MemoryLayout<Float>.size)
+                memset(outR, 0, nFrames * MemoryLayout<Float>.size)
+                return noErr
+            }
+
+            if pulled < nFrames {
+                // Smoothly fade out the last few samples before silence on a partial underrun.
+                if pulled > 0 {
+                    let fade = min(pulled, 32)
+                    let start = pulled - fade
+                    for i in 0..<fade {
+                        let g = Float(fade - 1 - i) / Float(fade)
+                        outL[start + i] *= g
+                        outR[start + i] *= g
+                    }
+                }
+                let rem = nFrames - pulled
+                memset(outL.advanced(by: pulled), 0, rem * MemoryLayout<Float>.size)
+                memset(outR.advanced(by: pulled), 0, rem * MemoryLayout<Float>.size)
+            }
+            return noErr
+        }
+
+        engine.attach(sourceNode)
+        engine.connect(sourceNode, to: engine.mainMixerNode, format: fmt)
+        engine.mainMixerNode.outputVolume = 1.0
+
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self, self.isPlaying else { return }
+            if !self.engine.isRunning {
+                try? self.engine.start()
+            }
+        }
+    }
+
+    deinit {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     func startPlayback() {
         guard !isPlaying else { return }
+        decodeLock.lock()
+        jitter.reset()
+        lastSeq = nil
+        loggedFirstAudio = false
+        decodeLock.unlock()
         do {
             try engine.start()
-            playerNode.play()
             isPlaying = true
         } catch {
             NSLog("[NyaAudio] AudioEngine start error: %@", error.localizedDescription)
@@ -43,48 +114,72 @@ final class AudioEngine {
     func stop() {
         stopMicrophone()
         if isPlaying {
-            playerNode.stop()
             engine.stop()
             isPlaying = false
         }
-        lock.lock()
-        scheduledBuffers = 0
+        decodeLock.lock()
+        jitter.reset()
+        lastSeq = nil
         loggedFirstAudio = false
-        lock.unlock()
+        decodeLock.unlock()
     }
 
     /// Decode a raw `nya` audio datagram (`u8 type | u32 seq | u64 ts_us | Opus`)
-    /// and schedule PCM playback with a tight 80ms cap so latency never drifts.
+    /// and push planar PCM into the adaptive jitter buffer.
     func enqueueDatagram(_ datagram: Data) {
-        guard isPlaying, !isMuted, datagram.count > 13 else { return }
-        let opusPayload = datagram.subdata(in: 13..<datagram.count)
-        guard let pcmBuf = codec.decode(opusPacket: opusPayload) else { return }
+        guard isPlaying, datagram.count > 13 else { return }
 
-        lock.lock()
-        if !loggedFirstAudio {
-            loggedFirstAudio = true
-            NSLog("[NyaAudio] first audio packet decoded: %u frames (%d bytes Opus)", pcmBuf.frameLength, opusPayload.count)
+        // Parse little-endian seq (bytes 1..5) and capture_ts_us (bytes 5..13) safely.
+        var seqLE: UInt32 = 0
+        var tsLE: UInt64 = 0
+        _ = withUnsafeMutableBytes(of: &seqLE) { dst in
+            datagram.copyBytes(to: dst, from: 1..<5)
         }
-        // Drop if queue already exceeds ~80 ms (8 x 10ms buffers) to prevent drift.
-        if scheduledBuffers >= 8 {
-            lock.unlock()
+        _ = withUnsafeMutableBytes(of: &tsLE) { dst in
+            datagram.copyBytes(to: dst, from: 5..<13)
+        }
+        let seq = UInt32(littleEndian: seqLE)
+        let senderTsUs = UInt64(littleEndian: tsLE)
+
+        decodeLock.lock()
+        // Reject late or duplicate packets BEFORE decoding so out-of-order datagrams
+        // never corrupt the stateful Opus decoder (mirrors nya-jitter RESTART_BEHIND = 50).
+        if let prev = lastSeq {
+            let d = seq &- prev
+            if d == 0 || (d > UInt32.max / 2 && (0 &- d) <= 50) {
+                decodeLock.unlock()
+                return
+            }
+        }
+        lastSeq = seq
+
+        let opusPayload = datagram.subdata(in: 13..<datagram.count)
+        guard let pcmBuf = codec.decode(opusPacket: opusPayload),
+              let chData = pcmBuf.floatChannelData,
+              pcmBuf.frameLength > 0 else {
+            decodeLock.unlock()
             return
         }
-        scheduledBuffers += 1
-        lock.unlock()
 
-        if !playerNode.isPlaying {
-            if !engine.isRunning {
-                try? engine.start()
-            }
-            playerNode.play()
+        if !loggedFirstAudio {
+            loggedFirstAudio = true
+            NSLog("[NyaAudio] first audio packet decoded: %u frames (%d bytes Opus, seq=%u)",
+                  pcmBuf.frameLength, opusPayload.count, seq)
         }
 
-        playerNode.scheduleBuffer(pcmBuf) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.scheduledBuffers = max(0, self.scheduledBuffers - 1)
-            self.lock.unlock()
+        let left = chData[0]
+        let right = pcmBuf.format.channelCount > 1 ? chData[1] : chData[0]
+        jitter.pushPlanar(
+            seq: seq,
+            senderTsUs: senderTsUs,
+            left: left,
+            right: right,
+            frames: pcmBuf.frameLength
+        )
+        decodeLock.unlock()
+
+        if !engine.isRunning {
+            try? engine.start()
         }
     }
 

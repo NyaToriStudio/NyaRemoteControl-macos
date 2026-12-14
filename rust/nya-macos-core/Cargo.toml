@@ -12,6 +12,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 nya-host-core = { path = "../nya-host-core" }
+nya-jitter = { path = "../../../common/crates/nya-jitter" }
 nya-proto = { path = "../../../common/crates/nya-proto" }
 nya-transport = { path = "../../../common/crates/nya-transport" }
 

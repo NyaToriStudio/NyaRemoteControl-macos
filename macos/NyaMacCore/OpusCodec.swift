@@ -37,7 +37,7 @@ public final class OpusCodec {
             self.opusFormat = opusFmt
             self.decoder = AVAudioConverter(from: opusFmt, to: pcmFormat)
             self.encoder = AVAudioConverter(from: pcmFormat, to: opusFmt)
-            self.encoder?.bitRate = 96_000
+            self.encoder?.bitRate = 192_000
         } else {
             self.opusFormat = nil
         }

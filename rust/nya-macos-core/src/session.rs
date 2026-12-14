@@ -359,6 +359,7 @@ pub struct Session {
     video_rx: Receiver<VideoOut>,
     audio_rx: Receiver<Vec<u8>>,
     putback_video: Mutex<Option<VideoOut>>,
+    pub mic_seq: std::sync::atomic::AtomicU32,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -408,6 +409,7 @@ impl Session {
             video_rx,
             audio_rx,
             putback_video: Mutex::new(None),
+            mic_seq: std::sync::atomic::AtomicU32::new(1),
             _runtime: runtime,
         })
     }

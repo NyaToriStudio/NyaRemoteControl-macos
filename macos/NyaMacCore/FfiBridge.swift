@@ -271,3 +271,47 @@ public final class NyaSessionClient {
         json.withCString { nya_session_update_shared_folders(h, $0) }
     }
 }
+
+/// Safe Swift wrapper around the Rust `nya-jitter` adaptive audio jitter buffer
+/// (48 kHz stereo planar float32, with transparent soft-limiting on pull).
+public final class NyaAudioJitterBuffer {
+    private var handle: OpaquePointer?
+
+    public init() {
+        self.handle = nya_audio_jitter_create()
+    }
+
+    deinit {
+        if let h = handle {
+            nya_audio_jitter_free(h)
+        }
+    }
+
+    public func reset() {
+        if let h = handle {
+            nya_audio_jitter_reset(h)
+        }
+    }
+
+    @discardableResult
+    public func pushPlanar(
+        seq: UInt32,
+        senderTsUs: UInt64,
+        left: UnsafePointer<Float>,
+        right: UnsafePointer<Float>,
+        frames: UInt32
+    ) -> Bool {
+        guard let h = handle else { return false }
+        return nya_audio_jitter_push_planar(h, seq, senderTsUs, left, right, frames)
+    }
+
+    public func pullPlanar(
+        maxFrames: UInt32,
+        deviceQueued: UInt32 = 0,
+        outLeft: UnsafeMutablePointer<Float>,
+        outRight: UnsafeMutablePointer<Float>
+    ) -> UInt32 {
+        guard let h = handle else { return 0 }
+        return nya_audio_jitter_pull_planar(h, maxFrames, deviceQueued, outLeft, outRight)
+    }
+}

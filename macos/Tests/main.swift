@@ -310,4 +310,28 @@ do {
     }
 }
 
-print("All 8 Swift NyaMacCore tests passed.")
+// 9. Adaptive audio jitter buffer FFI (pre-roll, dedup, and soft-limiting)
+do {
+    let jb = NyaAudioJitterBuffer()
+    let n = 480
+    var inL = [Float](repeating: 1.5, count: n)
+    var inR = [Float](repeating: -1.5, count: n)
+    var outL = [Float](repeating: 0, count: n)
+    var outR = [Float](repeating: 0, count: n)
+
+    // First packet (< 30ms initial target) should buffer without outputting yet
+    expect(jb.pushPlanar(seq: 1, senderTsUs: 10_000, left: &inL, right: &inR, frames: UInt32(n)), "seq 1 accepted")
+    expect(!jb.pushPlanar(seq: 1, senderTsUs: 10_000, left: &inL, right: &inR, frames: UInt32(n)), "duplicate seq 1 rejected")
+    expect(jb.pullPlanar(maxFrames: UInt32(n), deviceQueued: 0, outLeft: &outL, outRight: &outR) == 0, "pre-roll holds until target buffered")
+
+    // Push enough packets to reach >= 30ms initial target
+    expect(jb.pushPlanar(seq: 2, senderTsUs: 20_000, left: &inL, right: &inR, frames: UInt32(n)), "seq 2 accepted")
+    expect(jb.pushPlanar(seq: 3, senderTsUs: 30_000, left: &inL, right: &inR, frames: UInt32(n)), "seq 3 accepted")
+    let pulled = jb.pullPlanar(maxFrames: UInt32(n), deviceQueued: 0, outLeft: &outL, outRight: &outR)
+    expect(pulled == UInt32(n), "Expected \(n) frames pulled after pre-roll, got \(pulled)")
+    expect(outL[0] > 0.95 && outL[0] <= 1.0, "Expected soft-limited positive peak in (0.95, 1.0], got \(outL[0])")
+    expect(outR[0] < -0.95 && outR[0] >= -1.0, "Expected soft-limited negative peak in [-1.0, -0.95), got \(outR[0])")
+    print("PASS testAudioJitterBufferFfi: pulled=\(pulled), limited=\(String(format: "%.4f", outL[0]))")
+}
+
+print("All 9 Swift NyaMacCore tests passed.")

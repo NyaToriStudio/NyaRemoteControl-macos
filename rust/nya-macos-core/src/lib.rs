@@ -272,13 +272,110 @@ pub extern "C" fn nya_session_send_mic_opus(
         return;
     }
     let s = unsafe { &*session };
+    let seq = s.mic_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let payload = unsafe { std::slice::from_raw_parts(opus_data, opus_len) };
     let mut dg = Vec::with_capacity(13 + opus_len);
     dg.push(datagram_type::MIC);
-    dg.extend_from_slice(&0u32.to_le_bytes());
+    dg.extend_from_slice(&seq.to_le_bytes());
     dg.extend_from_slice(&ts_us.to_le_bytes());
     dg.extend_from_slice(payload);
     let _ = s.shared.cmds.send(NetCmd::Mic(dg));
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Audio Jitter Buffer (48 kHz stereo planar float32)
+// ---------------------------------------------------------------------------
+
+struct JitterState {
+    jb: nya_jitter::JitterBuffer,
+    epoch: std::time::Instant,
+    scratch: Vec<f32>,
+}
+
+pub struct NyaAudioJitterHandle {
+    inner: std::sync::Mutex<JitterState>,
+}
+
+#[no_mangle]
+pub extern "C" fn nya_audio_jitter_create() -> *mut NyaAudioJitterHandle {
+    Box::into_raw(Box::new(NyaAudioJitterHandle {
+        inner: std::sync::Mutex::new(JitterState {
+            jb: nya_jitter::JitterBuffer::new(),
+            epoch: std::time::Instant::now(),
+            scratch: Vec::with_capacity(4096),
+        }),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn nya_audio_jitter_free(jb: *mut NyaAudioJitterHandle) {
+    if !jb.is_null() {
+        unsafe { drop(Box::from_raw(jb)) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nya_audio_jitter_reset(jb: *mut NyaAudioJitterHandle) {
+    if jb.is_null() {
+        return;
+    }
+    let h = unsafe { &*jb };
+    if let Ok(mut st) = h.inner.lock() {
+        st.jb.reset();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nya_audio_jitter_push_planar(
+    jb: *mut NyaAudioJitterHandle,
+    seq: u32,
+    sender_ts_us: u64,
+    left: *const f32,
+    right: *const f32,
+    frames: u32,
+) -> bool {
+    if jb.is_null() || left.is_null() || right.is_null() || frames == 0 {
+        return false;
+    }
+    let h = unsafe { &*jb };
+    let n = frames as usize;
+    let l = unsafe { std::slice::from_raw_parts(left, n) };
+    let r = unsafe { std::slice::from_raw_parts(right, n) };
+    let Ok(mut st) = h.inner.lock() else { return false };
+    let now_us = st.epoch.elapsed().as_micros() as u64;
+    st.jb.push(seq, sender_ts_us, now_us, |out| {
+        out.reserve(n * 2);
+        for i in 0..n {
+            out.push(l[i]);
+            out.push(r[i]);
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nya_audio_jitter_pull_planar(
+    jb: *mut NyaAudioJitterHandle,
+    max_frames: u32,
+    device_queued: u32,
+    out_left: *mut f32,
+    out_right: *mut f32,
+) -> u32 {
+    if jb.is_null() || out_left.is_null() || out_right.is_null() || max_frames == 0 {
+        return 0;
+    }
+    let h = unsafe { &*jb };
+    let Ok(mut st) = h.inner.lock() else { return 0 };
+    let now_us = st.epoch.elapsed().as_micros() as u64;
+    let JitterState { jb, scratch, .. } = &mut *st;
+    scratch.clear();
+    let pulled = jb.pull(now_us, max_frames as usize, device_queued as usize, scratch);
+    let dst_l = unsafe { std::slice::from_raw_parts_mut(out_left, pulled) };
+    let dst_r = unsafe { std::slice::from_raw_parts_mut(out_right, pulled) };
+    for i in 0..pulled {
+        dst_l[i] = nya_jitter::soft_limit(scratch[i * 2]);
+        dst_r[i] = nya_jitter::soft_limit(scratch[i * 2 + 1]);
+    }
+    pulled as u32
 }
 
 fn send_input(session: *mut Session, ev: Ev) {

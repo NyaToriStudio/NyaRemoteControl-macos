@@ -15,6 +15,9 @@ typedef struct NyaAppHandle NyaAppHandle;
 /// Opaque handle to one active remote control session.
 typedef struct NyaSessionHandle NyaSessionHandle;
 
+/// Opaque handle to the 48 kHz stereo adaptive audio jitter buffer.
+typedef struct NyaAudioJitterHandle NyaAudioJitterHandle;
+
 /// Video frame metadata filled by `nya_session_next_video`.
 typedef struct NyaVideoFrameMeta {
     uint32_t length;
@@ -110,6 +113,31 @@ void nya_session_send_mic_opus(
     const uint8_t *opus_data,
     size_t opus_len,
     uint64_t ts_us
+);
+
+// ---------------------------------------------------------------------------
+// Adaptive Audio Jitter Buffer (48 kHz stereo planar float32)
+// ---------------------------------------------------------------------------
+
+NyaAudioJitterHandle *nya_audio_jitter_create(void);
+void nya_audio_jitter_free(NyaAudioJitterHandle *jb);
+void nya_audio_jitter_reset(NyaAudioJitterHandle *jb);
+
+bool nya_audio_jitter_push_planar(
+    NyaAudioJitterHandle *jb,
+    uint32_t seq,
+    uint64_t sender_ts_us,
+    const float *left,
+    const float *right,
+    uint32_t frames
+);
+
+uint32_t nya_audio_jitter_pull_planar(
+    NyaAudioJitterHandle *jb,
+    uint32_t max_frames,
+    uint32_t device_queued,
+    float *out_left,
+    float *out_right
 );
 
 // ---------------------------------------------------------------------------

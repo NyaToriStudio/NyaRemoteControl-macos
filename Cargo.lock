@@ -559,7 +559,7 @@ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "nya-host-core"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "if-addrs",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "nya-host-daemon"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "libc",
@@ -593,14 +593,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nya-jitter"
+version = "0.1.0"
+
+[[package]]
 name = "nya-macos-core"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "base64",
  "crossbeam-channel",
  "libc",
  "nya-host-core",
+ "nya-jitter",
  "nya-proto",
  "nya-transport",
  "serde",
@@ -636,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "nya-server"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "clap",
