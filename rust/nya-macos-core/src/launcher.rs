@@ -24,12 +24,24 @@ struct ClientUpdates {
     release: Option<Release>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActiveSessionEntry {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path_short: String,
+}
+
 struct AppInner {
     data_dir: PathBuf,
     decode_summary: String,
     cfg: Mutex<ClientConfig>,
     discovery: Mutex<(bool, DiscoveryReport)>,
     updates: Mutex<ClientUpdates>,
+    active_sessions: Mutex<Vec<ActiveSessionEntry>>,
     events_tx: Sender<Value>,
 }
 
@@ -52,6 +64,7 @@ struct HostJs<'a> {
     fingerprint_short: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     online: Option<bool>,
+    connected: bool,
 }
 
 impl AppInner {
@@ -103,6 +116,7 @@ impl AppInner {
     fn state_from_cfg(&self, cfg: &ClientConfig) -> Value {
         let (has_presence, rep) = self.discovery.lock().unwrap().clone();
         let update_info = self.updates.lock().unwrap().info.clone();
+        let active = self.active_sessions.lock().unwrap().clone();
         let online_set: HashSet<String> = rep
             .online_fingerprints
             .iter()
@@ -125,6 +139,14 @@ impl AppInner {
                 } else {
                     None
                 };
+                let connected = active.iter().any(|s| {
+                    (!h.fingerprint.is_empty()
+                        && !s.fingerprint.is_empty()
+                        && s.fingerprint.eq_ignore_ascii_case(&h.fingerprint))
+                        || s.address.eq_ignore_ascii_case(&h.address)
+                        || (!h.last_direct_addr.is_empty()
+                            && s.address.eq_ignore_ascii_case(&h.last_direct_addr))
+                });
                 HostJs {
                     name: &h.name,
                     address: &h.address,
@@ -135,6 +157,7 @@ impl AppInner {
                     settings: h.settings.as_ref(),
                     fingerprint_short: fp_parsed.map(|f| f.short()),
                     online,
+                    connected,
                 }
             })
             .collect();
@@ -157,6 +180,8 @@ impl AppInner {
             "check_updates": cfg.check_updates,
             "close_to_tray": cfg.close_to_tray,
             "autostart": cfg.autostart,
+            "tabbed_sessions": cfg.tabbed_sessions,
+            "active_sessions": active,
             "update": update_info,
             "decode": self.decode_summary,
             "hosts": hosts,
@@ -185,6 +210,7 @@ impl AppController {
             cfg: Mutex::new(cfg),
             discovery: Mutex::new((false, DiscoveryReport::default())),
             updates: Mutex::new(ClientUpdates::default()),
+            active_sessions: Mutex::new(Vec::new()),
             events_tx,
         });
         Self {
@@ -431,6 +457,24 @@ impl AppController {
                     .map_err(|e| format!("保存失败：{e:#}"))?;
                 Ok(self.inner.state_from_cfg(&cfg))
             }
+            "set_tabbed_sessions" => {
+                let on = args.get("on").and_then(Value::as_bool).unwrap_or(false);
+                let mut cfg = self.inner.cfg.lock().unwrap();
+                cfg.tabbed_sessions = on;
+                cfg.save(&self.inner.data_dir)
+                    .map_err(|e| format!("保存失败：{e:#}"))?;
+                Ok(self.inner.state_from_cfg(&cfg))
+            }
+            "set_active_sessions" => {
+                #[derive(Deserialize)]
+                struct Req {
+                    #[serde(default)]
+                    sessions: Vec<ActiveSessionEntry>,
+                }
+                let req: Req = serde_json::from_value(args).map_err(|e| e.to_string())?;
+                *self.inner.active_sessions.lock().unwrap() = req.sessions;
+                Ok(self.state_json())
+            }
             "record_connected" => {
                 let addr = args.get("address").and_then(Value::as_str).ok_or("缺少 address")?;
                 let server_name = args.get("server_name").and_then(Value::as_str);
@@ -456,6 +500,12 @@ impl AppController {
                 let addr = args.get("address").and_then(Value::as_str).unwrap_or("");
                 let cfg = self.inner.cfg.lock().unwrap();
                 let idx = cfg.find_host_index(addr);
+                let canonical_addr = idx
+                    .map(|i| cfg.hosts[i].address.clone())
+                    .unwrap_or_else(|| addr.trim().to_owned());
+                let host_name = idx
+                    .map(|i| cfg.hosts[i].name.clone())
+                    .unwrap_or_default();
                 let settings = idx
                     .and_then(|i| cfg.hosts[i].settings.clone())
                     .unwrap_or_else(|| cfg.defaults.clone());
@@ -473,11 +523,14 @@ impl AppController {
                     .map(|i| cfg.hosts[i].last_direct_addr.clone())
                     .unwrap_or_default();
                 Ok(json!({
+                    "canonical_address": canonical_addr,
+                    "host_name": host_name,
                     "client_name": cfg.effective_client_name(),
                     "fingerprint": fp,
                     "last_direct_addr": last_direct_addr,
                     "relays": cfg.relays,
                     "settings": settings,
+                    "tabbed_sessions": cfg.tabbed_sessions,
                 }))
             }
             _ => Err(format!("未实现的命令：{cmd}")),
@@ -728,6 +781,53 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn active_sessions_and_tabbed_mode_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("nya-launcher-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let ctrl = AppController::new(tmp.clone(), "VT".into());
+        let st = ctrl
+            .call(
+                "add_host",
+                json!({ "address": "192.168.1.50:47100", "name": "Office PC" }),
+            )
+            .unwrap();
+        assert_eq!(st["tabbed_sessions"], json!(false));
+        assert_eq!(st["hosts"][0]["connected"], json!(false));
+
+        let st = ctrl
+            .call("set_tabbed_sessions", json!({ "on": true }))
+            .unwrap();
+        assert_eq!(st["tabbed_sessions"], json!(true));
+
+        let st = ctrl
+            .call(
+                "set_active_sessions",
+                json!({
+                    "sessions": [
+                        {
+                            "id": "sess-1",
+                            "name": "Office PC",
+                            "address": "192.168.1.50:47100",
+                            "path_short": "UDP 直连"
+                        }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(st["hosts"][0]["connected"], json!(true));
+        assert_eq!(st["active_sessions"].as_array().unwrap().len(), 1);
+
+        let st = ctrl
+            .call("set_active_sessions", json!({ "sessions": [] }))
+            .unwrap();
+        assert_eq!(st["hosts"][0]["connected"], json!(false));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn launcher_update_check_and_verified_download_e2e() {

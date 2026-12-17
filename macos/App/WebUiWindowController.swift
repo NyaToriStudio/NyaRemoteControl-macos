@@ -59,6 +59,9 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
     var onAcceptFingerprint: ((Bool) -> Void)?
     var onInviteConfirm: ((Bool) -> Void)?
     var onPinChangedRetry: ((Bool) -> Void)?
+    var onFocusHost: ((String) -> Void)?
+    var onDisconnectHost: ((String) -> Void)?
+    var onTabbedSessionsChanged: ((Bool) -> Void)?
     var onHostCommand: ((String, [String: Any], @escaping (Result<Any, Error>) -> Void) -> Void)?
     var onElevateRequest: ((@escaping (Result<Void, Error>) -> Void) -> Void)?
     var onWindowHiddenOrClosed: (() -> Void)?
@@ -95,6 +98,7 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
         )
         win.title = "NyaRemoteControl"
         win.minSize = NSSize(width: 760, height: 520)
+        win.tabbingMode = .disallowed
         win.center()
 
         self.webView = WKWebView(frame: win.contentView!.bounds, configuration: config)
@@ -230,6 +234,20 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
             let retry = (args as? [String: Any])?["retry"] as? Bool ?? false
             onPinChangedRetry?(retry)
             reply(id: id, ok: true, data: NSNull())
+        case "focus_host":
+            if let addr = (args as? [String: Any])?["address"] as? String {
+                onFocusHost?(addr)
+            }
+            reply(id: id, ok: true, data: NSNull())
+        case "disconnect_host":
+            if let addr = (args as? [String: Any])?["address"] as? String {
+                onDisconnectHost?(addr)
+            }
+            forwardToAppClient(id: id, cmd: "state", args: NSNull())
+        case "set_tabbed_sessions":
+            let on = (args as? [String: Any])?["on"] as? Bool ?? false
+            forwardToAppClient(id: id, cmd: cmd, args: args)
+            onTabbedSessionsChanged?(on)
         case "set_close_to_tray":
             let on = (args as? [String: Any])?["on"] as? Bool ?? true
             self.closeToTray = on

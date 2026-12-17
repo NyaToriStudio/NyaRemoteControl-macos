@@ -42,6 +42,7 @@ struct RemoteStreamStats {
 /// - Remote cursor shape rendering (`NSCursor`)
 /// - `Ctrl+Option+Shift+...` session hotkeys & drag-and-drop file upload
 final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate, NSMenuDelegate {
+    static let sessionTabbingIdentifier = "com.nyaremote.session"
     let slot: UInt32
     let videoView: MetalVideoView
     private let session: NyaSessionClient
@@ -65,6 +66,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     private let micBtn: NSButton
     private let inputMenuBtn: NSButton
     private let moreMenuBtn: NSButton
+    private let launcherBtn: NSButton
     private let disconnectBtn: NSButton
     private var pillCenterXConstraint: NSLayoutConstraint?
     private var toolbarCenterXConstraint: NSLayoutConstraint?
@@ -161,6 +163,12 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     var onWindowBackingSizeChanged: ((UInt32, UInt32) -> Void)?
     var onTakeControl: ((Bool) -> Void)?
     var onUpdateSharedFolders: (([[String: Any]]) -> Void)?
+    var onShowLauncher: (() -> Void)?
+    var onBecameKey: (() -> Void)?
+    var onSecondaryWindowClosed: ((UInt32) -> Void)?
+    var peerSessionsProvider: (() -> [(id: UUID, title: String, isCurrent: Bool)])?
+    var onFocusPeerSession: ((UUID) -> Void)?
+    var onMergeAllTabs: (() -> Void)?
     var onDisconnect: (() -> Void)?
 
     init(
@@ -168,6 +176,8 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         hostTitle: String,
         session: NyaSessionClient,
         swapCmdCtrl: Bool,
+        preferTabbing: Bool = false,
+        useFrameAutosave: Bool = true,
         initialMode: String = "office",
         initialBitratePolicy: String = "auto",
         initialTransport: String = "auto",
@@ -201,8 +211,10 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             defer: false
         )
         win.title = slot == 0 ? hostTitle : "\(hostTitle) — 显示器 \(slot + 1)"
+        win.tabbingIdentifier = Self.sessionTabbingIdentifier
+        win.tabbingMode = preferTabbing ? .preferred : .automatic
         win.center()
-        if slot == 0 {
+        if slot == 0 && useFrameAutosave {
             win.setFrameAutosaveName("NyaRemoteDisplaySlot0")
         }
         win.acceptsMouseMovedEvents = true
@@ -247,6 +259,8 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.micBtn = Self.makeHudButton("麦克风")
         self.inputMenuBtn = Self.makeHudButton("键鼠 ▾")
         self.moreMenuBtn = Self.makeHudButton("⋯")
+        self.launcherBtn = Self.makeHudButton("主界面")
+        self.launcherBtn.toolTip = "打开 NyaRemoteControl 主界面 (⌃⌥⇧H)"
         self.disconnectBtn = Self.makeHudButton("断开")
         self.disconnectBtn.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.42, alpha: 1.0)
 
@@ -260,6 +274,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             self.inputMenuBtn,
             self.moreMenuBtn,
             Self.makeDivider(),
+            self.launcherBtn,
             self.disconnectBtn,
         ])
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -381,6 +396,8 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.inputMenuBtn.action = #selector(showInputMenu)
         self.moreMenuBtn.target = self
         self.moreMenuBtn.action = #selector(showMoreMenu)
+        self.launcherBtn.target = self
+        self.launcherBtn.action = #selector(showLauncherClicked)
         self.disconnectBtn.target = self
         self.disconnectBtn.action = #selector(disconnectClicked)
         self.takeControlBtn.target = self
@@ -880,6 +897,11 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         soundMuted = muted
         refreshButtonStates()
         refreshStatsHud()
+    }
+
+    func updateMicEnabled(_ enabled: Bool) {
+        micEnabled = enabled
+        refreshButtonStates()
     }
 
     func updateSessionRole(controlling: Bool, controller: String, viewers: [String]) {
@@ -1513,6 +1535,38 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     @objc private func showMoreMenu() {
         let menu = NSMenu(title: "更多")
 
+        let homeItem = NSMenuItem(title: "打开主界面  ⌃⌥⇧H", action: #selector(showLauncherClicked), keyEquivalent: "")
+        homeItem.target = self
+        menu.addItem(homeItem)
+
+        if let peers = peerSessionsProvider?(), peers.count >= 2 {
+            let switchItem = NSMenuItem(title: "切换远程设备（\(peers.count) 台）", action: nil, keyEquivalent: "")
+            let switchSub = NSMenu(title: "切换远程设备")
+            for p in peers {
+                let pi = NSMenuItem(title: p.title, action: #selector(focusPeerSessionClicked(_:)), keyEquivalent: "")
+                pi.target = self
+                pi.representedObject = p.id
+                pi.state = p.isCurrent ? .on : .off
+                switchSub.addItem(pi)
+            }
+            switchItem.submenu = switchSub
+            menu.addItem(switchItem)
+        }
+
+        let tabbedCount = window?.tabbedWindows?.count ?? 0
+        if tabbedCount > 1 {
+            let detachTab = NSMenuItem(title: "将当前标签页移出为独立窗口", action: #selector(moveTabToNewWindowClicked), keyEquivalent: "")
+            detachTab.target = self
+            menu.addItem(detachTab)
+        }
+        if let peers = peerSessionsProvider?(), peers.count >= 2 || (window != nil && NSApp.windows.filter({ $0.isVisible && $0.tabbingIdentifier == Self.sessionTabbingIdentifier }).count >= 2) {
+            let mergeTabs = NSMenuItem(title: "合并所有远程窗口为标签页", action: #selector(mergeAllTabsClicked), keyEquivalent: "")
+            mergeTabs.target = self
+            menu.addItem(mergeTabs)
+        }
+
+        menu.addItem(.separator())
+
         let sendFileItem = NSMenuItem(title: "发送文件…", action: #selector(pickAndSendFiles), keyEquivalent: "")
         sendFileItem.target = self
         menu.addItem(sendFileItem)
@@ -1837,6 +1891,24 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         window?.toggleFullScreen(nil)
     }
 
+    @objc private func showLauncherClicked() {
+        onShowLauncher?()
+    }
+
+    @objc private func focusPeerSessionClicked(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID {
+            onFocusPeerSession?(id)
+        }
+    }
+
+    @objc private func mergeAllTabsClicked() {
+        onMergeAllTabs?()
+    }
+
+    @objc private func moveTabToNewWindowClicked() {
+        window?.moveTabToNewWindow(nil)
+    }
+
     @objc private func disconnectClicked() {
         close()
     }
@@ -1844,6 +1916,9 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     /// Ctrl + Option + Shift + Key hotkeys (matching Windows Ctrl+Alt+Shift+...)
     private func handleSessionHotkey(_ keyCode: UInt16) -> Bool {
         switch keyCode {
+        case 0x04: // H: show main launcher window
+            showLauncherClicked()
+            return true
         case 0x11: // T: pin / unpin toolbar
             toggleToolbarPin()
             return true
@@ -1906,6 +1981,10 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         refreshCursorScaleIfNeeded()
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        onBecameKey?()
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         session.sendReleaseAll()
     }
@@ -1923,6 +2002,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             onDisconnect?()
         } else {
             session.stopStream(slot: slot)
+            onSecondaryWindowClosed?(slot)
         }
     }
 }

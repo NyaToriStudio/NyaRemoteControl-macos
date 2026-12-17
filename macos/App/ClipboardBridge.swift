@@ -6,6 +6,10 @@ final class ClipboardBridge: NSObject, NSPasteboardItemDataProvider {
     private let session: NyaSessionClient
     private var timer: Timer?
     private var lastChangeCount: Int
+    /// Only the currently focused (or most recently focused) remote session pushes
+    /// local pasteboard changes to its remote host, preventing clipboard broadcasts
+    /// across unfocused sessions while still supporting cross-remote copy & paste.
+    private var isActiveTarget: Bool = false
 
     private static let nyaPromisedType = NSPasteboard.PasteboardType("com.nyaremote.promised-file-offer")
     private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
@@ -257,7 +261,18 @@ final class ClipboardBridge: NSObject, NSPasteboardItemDataProvider {
         promiseLock.unlock()
     }
 
+    func setActiveTarget(_ active: Bool) {
+        DispatchQueue.main.async {
+            let becameActive = active && !self.isActiveTarget
+            self.isActiveTarget = active
+            if becameActive {
+                self.pollLocalPasteboard()
+            }
+        }
+    }
+
     private func pollLocalPasteboard() {
+        guard isActiveTarget else { return }
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChangeCount else { return }
         lastChangeCount = pb.changeCount

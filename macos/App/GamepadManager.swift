@@ -5,26 +5,47 @@ import NyaMacCore
 
 /// Maps USB / Bluetooth macOS `GCController` state to `nya.v1.Gamepad` (XInput layout)
 /// and drives `CoreHaptics` rumble feedback from host `GamepadRumble` messages.
+/// Shared across sessions so `GCController.valueChangedHandler` always routes to the focused session.
 final class GamepadManager {
-    private let session: NyaSessionClient
+    private let sessionLock = NSLock()
+    private weak var targetSession: NyaSessionClient?
+    private var started: Bool = false
     private var observers: [NSObjectProtocol] = []
     private var leftHapticEngine: CHHapticEngine?
     private var rightHapticEngine: CHHapticEngine?
     private var leftPlayer: CHHapticAdvancedPatternPlayer?
     private var rightPlayer: CHHapticAdvancedPatternPlayer?
 
-    init(session: NyaSessionClient) {
-        self.session = session
+    init(session: NyaSessionClient? = nil) {
+        self.targetSession = session
+    }
+
+    func setTargetSession(_ session: NyaSessionClient?) {
+        sessionLock.lock()
+        let prev = targetSession
+        targetSession = session
+        sessionLock.unlock()
+        if prev !== session {
+            stopHaptics()
+        }
+    }
+
+    private func currentSession() -> NyaSessionClient? {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return targetSession
     }
 
     func start() {
+        guard !started else { return }
+        started = true
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] n in
             if let c = n.object as? GCController { self?.attach(c) }
         })
         observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
             self?.stopHaptics()
-            self?.session.sendGamepad(index: 0, connected: false, buttons: 0, leftTrigger: 0, rightTrigger: 0, lx: 0, ly: 0, rx: 0, ry: 0)
+            self?.currentSession()?.sendGamepad(index: 0, connected: false, buttons: 0, leftTrigger: 0, rightTrigger: 0, lx: 0, ly: 0, rx: 0, ry: 0)
         })
         for c in GCController.controllers() {
             attach(c)
@@ -32,9 +53,16 @@ final class GamepadManager {
     }
 
     func stop() {
+        guard started else { return }
+        started = false
         stopHaptics()
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
+    }
+
+    func rumble(for session: NyaSessionClient, index: UInt32, largeMotor: UInt32, smallMotor: UInt32) {
+        guard currentSession() === session else { return }
+        rumble(index: index, largeMotor: largeMotor, smallMotor: smallMotor)
     }
 
     func rumble(index: UInt32, largeMotor: UInt32, smallMotor: UInt32) {
@@ -68,7 +96,7 @@ final class GamepadManager {
             if pad.buttonX.isPressed { buttons |= 0x4000 }
             if pad.buttonY.isPressed { buttons |= 0x8000 }
 
-            self.session.sendGamepad(
+            self.currentSession()?.sendGamepad(
                 index: 0,
                 connected: true,
                 buttons: buttons,

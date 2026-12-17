@@ -8,59 +8,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var tray: TrayController!
     private let hostDaemon = HostDaemonClient()
     private lazy var hostService = HostServiceManager(daemonClient: hostDaemon)
+    private let gamepad = GamepadManager()
 
-    private var activeSession: NyaSessionClient?
-    private var displayWindows: [UInt32: RemoteDisplayWindowController] = [:]
-    private var decoders: [UInt32: VideoToolboxDecoder] = [:]
-    private var audioEngine: AudioEngine?
-    private var clipboard: ClipboardBridge?
-    private var gamepad: GamepadManager?
+    private var sessions: [UUID: RemoteSessionController] = [:]
+    private var sessionOrder: [UUID] = []
+    private var pendingSessionId: UUID?
+    private var lastPendingAddress: String = ""
+    private var lastPendingTitle: String = ""
+    private var focusedSessionId: UUID?
+    private var tabbedSessions: Bool = false
+
     private var dataDir: String!
     private var pendingInviteLink: String?
-    private var currentSessionTitle: String = ""
-    private var currentSessionAddress: String = ""
-    private var currentHostSettings: [String: Any] = [:]
-    private var currentSwapCmdCtrl: Bool = false
-    private var currentPrintMode: String = "print"
-    private var currentMode: String = "office"
-    private var currentBitratePolicy: String = "auto"
-    private var currentTransportPref: String = "auto"
-    private var currentActiveTransport: String = "udp"
-    private var currentRouteMode: String = "auto"
-    private var currentPreferredRelay: String = ""
-    private var currentAvailableRelays: [String] = []
-    private var currentActivePathLabel: String = "UDP 直连"
-    private var currentActivePathShort: String = "UDP 直连"
-    private var currentActiveRelayServer: String = ""
-    private var currentSoundMuted: Bool = false
-    private var currentVdCount: UInt32 = 0
-    private var currentPhysicalOff: Bool = false
-    private var currentBlockInput: Bool = false
-    private var currentDisplays: [RemoteDisplayItem] = []
-    private var currentVirtualDisplayAvailable: Bool = false
-    private var currentMicDevice: String = ""
-    private struct CachedCursorShape {
-        let id: UInt32
-        let width: Int
-        let height: Int
-        let hotX: Int
-        let hotY: Int
-        let rgba: Data
-    }
-
-    private var currentSharedFolders: [[String: Any]] = []
-    private var currentFolderMountNote: String = ""
-    private var sessionCursorShapes: [UInt32: CachedCursorShape] = [:]
-    private var sessionCursorStates: [UInt32: (shapeId: UInt32, visible: Bool)] = [:]
-    private var pendingOpenNewVirtualWindow: Bool = false
-    private var virtualResizeTimer: Timer?
-    private var clientStatsTimer: Timer?
     private var hostPollTimer: Timer?
     private var lastPushedHostSnapJson: String = ""
-    private var decodedFramesThisSec: UInt32 = 0
-    private var lastDecodeMs: Float = 0
-    private var statsLock = NSLock()
-    private var lastSentVirtualSize: (UInt32, UInt32) = (0, 0)
     private var appStopping: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -79,37 +40,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.launcher = WebUiWindowController(appClient: appClient, webRoot: webRoot)
         startAppEventLoop()
 
-        // Sync initial close_to_tray & check_updates settings from config.toml
+        // Sync initial close_to_tray, tabbed_sessions & check_updates settings from client.toml
         let initRaw = appClient.call(cmd: "state", argsJson: "null")
         if let sd = initRaw.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
            let st = root["data"] as? [String: Any] {
             self.launcher.closeToTray = st["close_to_tray"] as? Bool ?? true
+            self.tabbedSessions = st["tabbed_sessions"] as? Bool ?? false
             if st["check_updates"] as? Bool ?? true {
                 _ = appClient.call(cmd: "update_check", argsJson: #"{"silent":true}"#)
             }
         }
+
         self.launcher.onConnectRequest = { [weak self] addr, name in
-            self?.startSession(address: addr, name: name)
+            self?.startOrFocusSession(address: addr, name: name)
+        }
+        self.launcher.onFocusHost = { [weak self] query in
+            self?.focusSession(matching: query)
+        }
+        self.launcher.onDisconnectHost = { [weak self] query in
+            self?.disconnectSession(matching: query)
+        }
+        self.launcher.onTabbedSessionsChanged = { [weak self] on in
+            self?.applyTabbedSessionsMode(on)
         }
         self.launcher.onCancelConnect = { [weak self] in
-            self?.stopSession()
-            self?.launcher.emit(event: "connect", payload: ["phase": "idle"])
+            guard let self else { return }
+            if let pid = self.pendingSessionId {
+                self.stopSession(id: pid)
+            }
+            self.launcher.emit(event: "connect", payload: ["phase": "idle"])
         }
         self.launcher.onSubmitPairingCode = { [weak self] code in
-            self?.activeSession?.submitPairingCode(code ?? "")
+            guard let self else { return }
+            let target = self.pendingSessionId.flatMap { self.sessions[$0] }
+            target?.session.submitPairingCode(code ?? "")
             if code == nil || code!.isEmpty {
-                self?.launcher.emit(event: "connect", payload: ["phase": "idle"])
+                if let pid = self.pendingSessionId {
+                    self.stopSession(id: pid)
+                }
+                self.launcher.emit(event: "connect", payload: ["phase": "idle"])
             } else {
-                self?.launcher.emit(event: "connect", payload: ["phase": "connecting", "label": self?.currentSessionTitle ?? ""])
+                self.launcher.emit(event: "connect", payload: ["phase": "connecting", "label": target?.title ?? self.lastPendingTitle])
             }
         }
         self.launcher.onAcceptFingerprint = { [weak self] ok in
-            self?.activeSession?.acceptFingerprint(ok)
+            guard let self else { return }
+            let target = self.pendingSessionId.flatMap { self.sessions[$0] }
+            target?.session.acceptFingerprint(ok)
             if ok {
-                self?.launcher.emit(event: "connect", payload: ["phase": "connecting", "label": self?.currentSessionTitle ?? ""])
+                self.launcher.emit(event: "connect", payload: ["phase": "connecting", "label": target?.title ?? self.lastPendingTitle])
             } else {
-                self?.launcher.emit(event: "connect", payload: ["phase": "idle"])
+                if let pid = self.pendingSessionId {
+                    self.stopSession(id: pid)
+                }
+                self.launcher.emit(event: "connect", payload: ["phase": "idle"])
             }
         }
         self.launcher.onInviteConfirm = { [weak self] ok in
@@ -118,14 +103,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.pendingInviteLink = nil
             self.launcher.emit(event: "connect", payload: ["phase": "idle"])
             if ok, let link {
-                self.startSession(address: link, name: nil)
+                self.startOrFocusSession(address: link, name: nil)
             }
         }
         self.launcher.onPinChangedRetry = { [weak self] retry in
             guard let self else { return }
-            let addr = self.currentSessionAddress
-            let title = self.currentSessionTitle
-            self.stopSession()
+            let addr = self.lastPendingAddress
+            let title = self.lastPendingTitle
+            if let pid = self.pendingSessionId {
+                self.stopSession(id: pid)
+            }
             self.launcher.emit(event: "connect", payload: ["phase": "idle"])
             if retry, !addr.isEmpty {
                 let clearReq = "{\"address\":\"\(addr)\"}"
@@ -135,9 +122,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    let stateObj = parsed["data"] {
                     self.launcher.emit(event: "state", payload: stateObj)
                 }
-                self.startSession(address: addr, name: title.isEmpty ? nil : title)
+                self.startOrFocusSession(address: addr, name: title.isEmpty ? nil : title)
             }
         }
+
         self.hostService.onSnapshotChanged = { [weak self] in
             self?.pushHostSnapshotIfChanged(force: true)
         }
@@ -178,13 +166,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         self.tray = TrayController(
-            onShow: { [weak self] in
-                self?.launcher.showWindow(nil)
-                NSApp.activate(ignoringOtherApps: true)
+            onShowLauncher: { [weak self] in
+                self?.showLauncherWindow()
+            },
+            sessionsProvider: { [weak self] in
+                self?.buildTraySessionEntries() ?? []
+            },
+            onFocusSession: { [weak self] id, slot in
+                self?.sessions[id]?.focusWindow(slot: slot)
+            },
+            onDisconnectSession: { [weak self] id in
+                self?.stopSession(id: id)
+            },
+            onDisconnectAll: { [weak self] in
+                self?.stopAllSessions()
+            },
+            onMergeTabs: { [weak self] in
+                self?.mergeAllRemoteWindowsToTabs()
             },
             onQuit: { [weak self] in
                 self?.appStopping = true
-                self?.stopSession()
+                self?.stopAllSessions()
                 self?.hostService.lock()
                 self?.launcher.closeToTray = false
                 NSApp.terminate(nil)
@@ -192,8 +194,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showLauncherWindow()
+        }
+        return true
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        return tray?.buildDockMenu()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         appStopping = true
+        stopAllSessions()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -202,7 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                let data = invJson.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 pendingInviteLink = url.absoluteString
-                launcher.showWindow(nil)
+                showLauncherWindow()
                 launcher.emit(event: "connect", payload: [
                     "phase": "invite",
                     "label": obj["name"] as? String ?? "远程电脑",
@@ -210,6 +224,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ])
             }
         }
+    }
+
+    @objc private func showLauncherWindow() {
+        if let win = launcher.window, win.isMiniaturized {
+            win.deminiaturize(nil)
+        }
+        launcher.showWindow(nil)
+        launcher.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func pushHostSnapshotIfChanged(force: Bool) {
@@ -224,8 +247,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launcher.emit(event: "host.snapshot", payload: snap)
     }
 
-    /// Step-by-step guided wizard shown right after enabling macOS remote control
-    /// if Screen Recording or Accessibility permissions are not yet granted.
     private func presentPermissionsOnboardingWizard() {
         NSApp.activate(ignoringOtherApps: true)
         if !CGPreflightScreenCaptureAccess() {
@@ -262,16 +283,125 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return cwd.appendingPathComponent("../common/web/dist").standardizedFileURL
     }
 
-    private func startSession(address: String, name: String?) {
-        stopSession()
-        let caps = VideoToolboxDecoder.probeCapabilities()
+    // MARK: - Multi-Session Management
 
-        // Support pasting a `nyaremote://pair?...` invite link directly into the address box.
+    private func orderedSessions() -> [RemoteSessionController] {
+        sessionOrder.compactMap { sessions[$0] }
+    }
+
+    private func connectedSessions() -> [RemoteSessionController] {
+        orderedSessions().filter { $0.isConnected }
+    }
+
+    private func allRemoteWindows() -> [NSWindow] {
+        orderedSessions().flatMap { ctrl in
+            ctrl.displayWindows.keys.sorted().compactMap { ctrl.displayWindows[$0]?.window }
+        }
+    }
+
+    private func visibleRemoteWindows() -> [NSWindow] {
+        allRemoteWindows().filter { $0.isVisible }
+    }
+
+    private func buildTraySessionEntries() -> [TraySessionMenuEntry] {
+        connectedSessions().map { ctrl in
+            TraySessionMenuEntry(
+                id: ctrl.id,
+                title: ctrl.title,
+                pathShort: ctrl.activePathShort,
+                displaySlots: ctrl.sortedDisplaySlots(),
+                isActive: ctrl.hasKeyWindow() || focusedSessionId == ctrl.id
+            )
+        }
+    }
+
+    private func focusSession(matching query: String) {
+        if let found = orderedSessions().first(where: { $0.isConnected && $0.matches(query: query) }) {
+            found.focusWindow()
+        }
+    }
+
+    private func disconnectSession(matching query: String) {
+        if let found = orderedSessions().first(where: { $0.matches(query: query) }) {
+            stopSession(id: found.id)
+        }
+    }
+
+    private func activateSessionFocus(_ id: UUID) {
+        guard let target = sessions[id] else { return }
+        focusedSessionId = id
+        for (_, s) in sessions {
+            s.setClipboardActive(s.id == id)
+        }
+        gamepad.start()
+        gamepad.setTargetSession(target.session)
+    }
+
+    private func syncActiveSessionsToWeb() {
+        let entries: [[String: Any]] = connectedSessions().map { ctrl in
+            [
+                "id": ctrl.id.uuidString,
+                "name": ctrl.title,
+                "address": ctrl.canonicalAddress.isEmpty ? ctrl.targetAddress : ctrl.canonicalAddress,
+                "fingerprint": ctrl.fingerprint,
+                "path_short": ctrl.activePathShort,
+            ]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: ["sessions": entries]),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let rawState = appClient.call(cmd: "set_active_sessions", argsJson: json)
+        if let sd = rawState.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
+           let stateObj = parsed["data"] {
+            launcher.emit(event: "state", payload: stateObj)
+        }
+    }
+
+    private func applyTabbedSessionsMode(_ on: Bool) {
+        tabbedSessions = on
+        if on {
+            for w in allRemoteWindows() {
+                w.tabbingMode = .preferred
+            }
+            mergeAllRemoteWindowsToTabs()
+        } else {
+            separateAllTabbedRemoteWindows()
+        }
+    }
+
+    @objc private func mergeAllRemoteWindowsToTabs() {
+        let candidates = visibleRemoteWindows().filter { !$0.styleMask.contains(.fullScreen) }
+        guard candidates.count >= 2 else { return }
+        let anchor = candidates.first(where: { $0.isKeyWindow }) ?? candidates[0]
+        for w in candidates where w !== anchor {
+            if w.tabGroup !== anchor.tabGroup {
+                anchor.addTabbedWindow(w, ordered: .above)
+            }
+        }
+        anchor.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func separateAllTabbedRemoteWindows() {
+        let wins = allRemoteWindows()
+        for w in wins {
+            w.tabbingMode = .automatic
+        }
+        for w in wins where w.isVisible && !w.styleMask.contains(.fullScreen) {
+            if (w.tabbedWindows?.count ?? 0) > 1 {
+                w.moveTabToNewWindow(nil)
+            }
+        }
+    }
+
+    private func startOrFocusSession(address: String, name: String?) {
         var targetAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetAddr.isEmpty else { return }
+
         var targetAddrs: [String] = []
         var pairingCode = ""
         var fingerprint = ""
-        var displayName = name ?? targetAddr
+        var displayName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         if let invJson = NyaAppClient.parseInvite(targetAddr),
            let data = invJson.data(using: .utf8),
@@ -280,68 +410,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             targetAddr = targetAddrs.first ?? targetAddr
             pairingCode = inv["code"] as? String ?? ""
             fingerprint = inv["fingerprint"] as? String ?? ""
-            if let invName = inv["name"] as? String, !invName.isEmpty {
+            if displayName.isEmpty, let invName = inv["name"] as? String, !invName.isEmpty {
                 displayName = invName
             }
         }
 
-        let effRaw = appClient.call(cmd: "effective_settings", argsJson: "{\"address\":\"\(targetAddr)\"}")
+        var canonicalAddr = targetAddr
         var swapCmdCtrl = false
         var wantHdrSetting = true
         var settingsDict: [String: Any] = [:]
         var clientName = Host.current().localizedName ?? "Mac"
         var lastDirectAddr = ""
         var relaysVal: [[String: Any]] = []
-        if let d = effRaw.data(using: .utf8),
-           let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-           let data = root["data"] as? [String: Any] {
-            if fingerprint.isEmpty {
-                fingerprint = data["fingerprint"] as? String ?? ""
-            }
-            clientName = data["client_name"] as? String ?? clientName
-            lastDirectAddr = data["last_direct_addr"] as? String ?? ""
-            relaysVal = data["relays"] as? [[String: Any]] ?? []
-            if let settings = data["settings"] as? [String: Any] {
-                settingsDict = settings
-                swapCmdCtrl = settings["swap_cmd_ctrl"] as? Bool ?? false
-                wantHdrSetting = settings["hdr"] as? Bool ?? true
+
+        if let reqData = try? JSONSerialization.data(withJSONObject: ["address": targetAddr]),
+           let reqJson = String(data: reqData, encoding: .utf8) {
+            let effRaw = appClient.call(cmd: "effective_settings", argsJson: reqJson)
+            if let d = effRaw.data(using: .utf8),
+               let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let data = root["data"] as? [String: Any] {
+                if let cAddr = data["canonical_address"] as? String, !cAddr.isEmpty {
+                    canonicalAddr = cAddr
+                }
+                if displayName.isEmpty, let hName = data["host_name"] as? String, !hName.isEmpty {
+                    displayName = hName
+                }
+                if fingerprint.isEmpty {
+                    fingerprint = data["fingerprint"] as? String ?? ""
+                }
+                if let ts = data["tabbed_sessions"] as? Bool {
+                    self.tabbedSessions = ts
+                }
+                clientName = data["client_name"] as? String ?? clientName
+                lastDirectAddr = data["last_direct_addr"] as? String ?? ""
+                relaysVal = data["relays"] as? [[String: Any]] ?? []
+                if let settings = data["settings"] as? [String: Any] {
+                    settingsDict = settings
+                    swapCmdCtrl = settings["swap_cmd_ctrl"] as? Bool ?? false
+                    wantHdrSetting = settings["hdr"] as? Bool ?? true
+                }
             }
         }
 
-        self.currentSessionTitle = displayName
-        self.currentSessionAddress = targetAddr
-        self.currentHostSettings = settingsDict
-        self.currentSwapCmdCtrl = swapCmdCtrl
-        self.currentPrintMode = settingsDict["print_mode"] as? String ?? "print"
-        self.currentMode = settingsDict["mode"] as? String ?? "office"
-        self.currentBitratePolicy = settingsDict["bitrate_policy"] as? String ?? "auto"
-        self.currentTransportPref = settingsDict["transport"] as? String ?? "auto"
-        self.currentActiveTransport = "udp"
-        self.currentRouteMode = settingsDict["route_mode"] as? String ?? "auto"
-        self.currentPreferredRelay = settingsDict["preferred_relay"] as? String ?? ""
-        self.currentAvailableRelays = relaysVal.compactMap { item -> String? in
+        if displayName.isEmpty {
+            displayName = targetAddr
+        }
+
+        // If already connected to this exact host, bring its window/tab to front instead of reconnecting!
+        if let existing = connectedSessions().first(where: {
+            $0.matches(query: targetAddr, canonicalQuery: canonicalAddr, queryFingerprint: fingerprint)
+        }) {
+            launcher.emit(event: "connect", payload: ["phase": "idle"])
+            existing.focusWindow()
+            return
+        }
+
+        // Cancel any unfinished connection attempt in progress (leaving established sessions untouched).
+        if let pid = pendingSessionId, let pendingCtrl = sessions[pid], !pendingCtrl.isConnected {
+            stopSession(id: pid)
+        }
+
+        let caps = VideoToolboxDecoder.probeCapabilities()
+        let availableRelays = relaysVal.compactMap { item -> String? in
             let enabled = item["enabled"] as? Bool ?? true
             let srv = (item["server"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let tok = (item["token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return (enabled && !srv.isEmpty && !tok.isEmpty) ? srv : nil
         }
-        self.currentActivePathLabel = "UDP 直连"
-        self.currentActivePathShort = "UDP 直连"
-        self.currentActiveRelayServer = ""
-        self.currentSoundMuted = !(settingsDict["audio"] as? Bool ?? true)
-        self.currentVdCount = UInt32(settingsDict["vd_count"] as? Int ?? 0)
-        self.currentPhysicalOff = settingsDict["physical_off"] as? Bool ?? false
-        self.currentBlockInput = settingsDict["block_input"] as? Bool ?? false
-        self.currentDisplays = []
-        self.currentVirtualDisplayAvailable = false
-        self.currentMicDevice = ""
-        self.currentSharedFolders = settingsDict["shared_folders"] as? [[String: Any]] ?? []
-        self.currentFolderMountNote = ""
-        self.pendingOpenNewVirtualWindow = false
-        launcher.emit(event: "connect", payload: ["phase": "connecting", "label": displayName])
 
-        // Only request HDR10 passthrough on true reference HDR/XDR displays;
-        // standard MacBook Air LCDs have reference EDR == 1.0 and look best with host HDR->SDR.
+        // Only request HDR10 passthrough on true reference HDR/XDR displays.
         let screenSupportsHdr = (NSScreen.main?.maximumReferenceExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
         let enableHdr = wantHdrSetting && screenSupportsHdr
         let cfgObj: [String: Any] = [
@@ -383,532 +520,164 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let cfgData = try? JSONSerialization.data(withJSONObject: cfgObj),
               let cfgJson = String(data: cfgData, encoding: .utf8) else { return }
 
+        self.lastPendingAddress = targetAddr
+        self.lastPendingTitle = displayName
+        launcher.emit(event: "connect", payload: ["phase": "connecting", "label": displayName])
+
         do {
-            let session = try NyaSessionClient(dataDir: dataDir, configJson: cfgJson)
-            self.activeSession = session
-            let audio = AudioEngine()
-            audio.isMuted = currentSoundMuted
-            audio.startPlayback()
-            self.audioEngine = audio
+            let controller = try RemoteSessionController(
+                dataDir: dataDir,
+                appClient: appClient,
+                targetAddress: targetAddr,
+                canonicalAddress: canonicalAddr,
+                fingerprint: fingerprint,
+                displayName: displayName,
+                configJson: cfgJson,
+                settingsDict: settingsDict,
+                swapCmdCtrl: swapCmdCtrl,
+                availableRelays: availableRelays
+            )
+            let cid = controller.id
+            self.sessions[cid] = controller
+            self.sessionOrder.append(cid)
+            self.pendingSessionId = cid
 
-            let clip = ClipboardBridge(session: session)
-            clip.start()
-            self.clipboard = clip
-
-            let gp = GamepadManager(session: session)
-            gp.start()
-            self.gamepad = gp
-
-            self.clientStatsTimer?.invalidate()
-            self.clientStatsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self, weak session] _ in
-                guard let self, let session else { return }
-                self.statsLock.lock()
-                let fps = self.decodedFramesThisSec
-                let decMs = self.lastDecodeMs
-                self.decodedFramesThisSec = 0
-                self.statsLock.unlock()
-                session.sendClientStats(decodeMsP50: decMs, renderMsP50: 0.5, framesDropped: 0, fps: fps)
+            controller.preferTabbingProvider = { [weak self] in
+                self?.tabbedSessions ?? false
+            }
+            controller.useFrameAutosaveProvider = { [weak self] in
+                self?.visibleRemoteWindows().isEmpty ?? true
+            }
+            controller.onPhaseEvent = { [weak self] payload in
+                guard let self else { return }
+                if (payload["phase"] as? String) == "idle", self.pendingSessionId == cid {
+                    self.pendingSessionId = nil
+                }
+                self.launcher.emit(event: "connect", payload: payload)
+            }
+            controller.onNotice = { [weak self] kind, text in
+                self?.launcher.emit(event: "notice", payload: ["kind": kind, "text": text])
+            }
+            controller.onStateUpdated = { [weak self] stateObj in
+                self?.launcher.emit(event: "state", payload: stateObj)
+            }
+            controller.onConnectedChanged = { [weak self] in
+                self?.syncActiveSessionsToWeb()
+            }
+            controller.onShowLauncher = { [weak self] in
+                self?.showLauncherWindow()
+            }
+            controller.peerSessionsProvider = { [weak self] in
+                guard let self else { return [] }
+                return self.connectedSessions().map { s in
+                    (id: s.id, title: s.title, isCurrent: s.id == cid)
+                }
+            }
+            controller.onFocusPeerSession = { [weak self] peerId in
+                self?.sessions[peerId]?.focusWindow()
+            }
+            controller.onMergeAllTabs = { [weak self] in
+                self?.mergeAllRemoteWindowsToTabs()
+            }
+            controller.onSessionFocused = { [weak self] focusedId in
+                self?.activateSessionFocus(focusedId)
+            }
+            controller.onMicWillEnable = { [weak self] activeMicId in
+                guard let self else { return }
+                for (id, other) in self.sessions where id != activeMicId {
+                    other.disableMicrophone()
+                }
+            }
+            controller.onGamepadRumble = { [weak self] sess, idx, large, small in
+                self?.gamepad.rumble(for: sess, index: idx, largeMotor: large, smallMotor: small)
+            }
+            controller.onWindowOpened = { [weak self, weak controller] winCtrl, slot in
+                guard let self, let controller else { return }
+                let existingWins = self.visibleRemoteWindows()
+                if let newWin = winCtrl.window {
+                    if self.tabbedSessions && slot == 0,
+                       let anchor = existingWins.first(where: { $0 !== newWin && !$0.styleMask.contains(.fullScreen) }) {
+                        winCtrl.showWindow(nil)
+                        if newWin.tabGroup !== anchor.tabGroup {
+                            anchor.addTabbedWindow(newWin, ordered: .above)
+                        }
+                        newWin.makeKeyAndOrderFront(nil)
+                    } else {
+                        if let anchor = existingWins.last(where: { $0 !== newWin && !$0.styleMask.contains(.fullScreen) }) {
+                            let topLeft = NSPoint(x: anchor.frame.minX, y: anchor.frame.maxY)
+                            _ = newWin.cascadeTopLeft(from: topLeft)
+                        }
+                        winCtrl.showWindow(nil)
+                        newWin.makeKeyAndOrderFront(nil)
+                    }
+                } else {
+                    winCtrl.showWindow(nil)
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                self.activateSessionFocus(controller.id)
+            }
+            controller.onSessionEnded = { [weak self] endedId in
+                self?.handleSessionEnded(id: endedId)
             }
 
-            startSessionLoops(session: session, address: targetAddr, swapCmdCtrl: swapCmdCtrl)
+            controller.start()
         } catch {
             launcher.emit(event: "connect", payload: ["phase": "idle"])
             launcher.emit(event: "notice", payload: ["kind": "error", "text": error.localizedDescription])
         }
     }
 
-    private func openDisplayWindow(slot: UInt32, title: String, session: NyaSessionClient, swapCmdCtrl: Bool) {
-        let win = RemoteDisplayWindowController(
-            slot: slot,
-            hostTitle: title,
-            session: session,
-            swapCmdCtrl: swapCmdCtrl,
-            initialMode: currentMode,
-            initialBitratePolicy: currentBitratePolicy,
-            initialTransport: currentTransportPref,
-            initialRouteMode: currentRouteMode,
-            initialPreferredRelay: currentPreferredRelay,
-            availableRelays: currentAvailableRelays,
-            initialSoundMuted: currentSoundMuted,
-            initialVdCount: currentVdCount,
-            initialPhysicalOff: currentPhysicalOff,
-            initialBlockInput: currentBlockInput
-        )
-        win.updateSessionInfo(
-            displays: currentDisplays,
-            virtualDisplayAvailable: currentVirtualDisplayAvailable,
-            micDevice: currentMicDevice
-        )
-        win.sharedFolders = currentSharedFolders
-        win.folderMountNote = currentFolderMountNote
-        win.updateTransport(
-            currentActiveTransport,
-            pathLabel: currentActivePathLabel,
-            pathShort: currentActivePathShort,
-            relayServer: currentActiveRelayServer
-        )
-        win.onDisconnect = { [weak self] in self?.stopSession() }
-        win.onSoundMuteToggle = { [weak self] muted in
-            guard let self else { return }
-            self.currentSoundMuted = muted
-            self.audioEngine?.isMuted = muted
-            for (_, w) in self.displayWindows { w.updateSoundMuted(muted) }
-            self.persistCurrentHostSettings(["audio": !muted])
+    private func stopSession(id: UUID) {
+        guard let ctrl = sessions.removeValue(forKey: id) else { return }
+        sessionOrder.removeAll { $0 == id }
+        if pendingSessionId == id {
+            pendingSessionId = nil
         }
-        win.onModeChanged = { [weak self] mode in
-            guard let self else { return }
-            self.currentMode = mode
-            for (_, w) in self.displayWindows {
-                w.isGameMode = (mode == "game")
-            }
-            self.persistCurrentHostSettings(["mode": mode])
-        }
-        win.onBitratePolicyChanged = { [weak self] policy in
-            guard let self else { return }
-            self.currentBitratePolicy = policy
-            for (_, w) in self.displayWindows { w.bitratePolicy = policy }
-            self.persistCurrentHostSettings(["bitrate_policy": policy])
-        }
-        win.onSwapCmdCtrlChanged = { [weak self] swap in
-            guard let self else { return }
-            self.currentSwapCmdCtrl = swap
-            for (_, w) in self.displayWindows { w.swapCmdCtrl = swap }
-            self.persistCurrentHostSettings(["swap_cmd_ctrl": swap])
-        }
-        win.onPrimaryDisplaySwitched = { [weak self] displayId in
-            self?.persistCurrentHostSettings(["display": Int(displayId)])
-        }
-        win.onMicToggle = { [weak self, weak session] enabled in
-            guard let self, let session else { return }
-            if enabled {
-                self.audioEngine?.startMicrophone { opus, tsUs in
-                    session.sendMicOpus(opus, tsUs: tsUs)
-                }
-            } else {
-                self.audioEngine?.stopMicrophone()
-            }
-        }
-        win.onDisplaySetupChanged = { [weak self, weak session] vdCount, physicalOff, blockInput, vdW, vdH in
-            guard let self, let session else { return }
-            self.currentVdCount = vdCount
-            self.currentPhysicalOff = physicalOff && vdCount > 0
-            self.currentBlockInput = blockInput
-            for (_, w) in self.displayWindows {
-                w.updateDisplaySetupState(vdCount: self.currentVdCount, physicalOff: self.currentPhysicalOff, blockInput: self.currentBlockInput)
-            }
-            session.setDisplaySetup(
-                vdCount: self.currentVdCount,
-                physicalOff: self.currentPhysicalOff,
-                blockInput: self.currentBlockInput,
-                vdWidth: vdW,
-                vdHeight: vdH
-            )
-            var patch: [String: Any] = [
-                "vd_count": Int(self.currentVdCount),
-                "physical_off": self.currentPhysicalOff,
-                "block_input": self.currentBlockInput,
-            ]
-            if vdW > 0 && vdH > 0 {
-                patch["vd_width"] = Int(vdW)
-                patch["vd_height"] = Int(vdH)
-            }
-            self.persistCurrentHostSettings(patch)
-        }
-        win.onOpenNewWindow = { [weak self, weak session] displayId in
-            guard let self, let session else { return }
-            var nextSlot: UInt32 = 1
-            while self.displayWindows[nextSlot] != nil { nextSlot += 1 }
-            self.openDisplayWindow(slot: nextSlot, title: self.currentSessionTitle, session: session, swapCmdCtrl: self.currentSwapCmdCtrl)
-            session.switchDisplay(slot: nextSlot, displayId: displayId)
-        }
-        win.onCreateVirtualAndOpenWindow = { [weak self, weak session] in
-            guard let self, let session, self.currentVdCount < 4 else { return }
-            self.currentVdCount += 1
-            self.pendingOpenNewVirtualWindow = true
-            for (_, w) in self.displayWindows {
-                w.updateDisplaySetupState(vdCount: self.currentVdCount, physicalOff: self.currentPhysicalOff, blockInput: self.currentBlockInput)
-            }
-            session.setDisplaySetup(
-                vdCount: self.currentVdCount,
-                physicalOff: self.currentPhysicalOff,
-                blockInput: self.currentBlockInput,
-                vdWidth: 1920,
-                vdHeight: 1080
-            )
-            self.persistCurrentHostSettings(["vd_count": Int(self.currentVdCount)])
-        }
-        win.onTransportChanged = { [weak self, weak session] pref in
-            guard let self, let session else { return }
-            self.currentTransportPref = pref
-            for (_, w) in self.displayWindows { w.transportPref = pref }
-            self.persistCurrentHostSettings(["transport": pref])
-            session.setTransport(pref)
-        }
-        win.onRouteChanged = { [weak self, weak session] mode, relay in
-            guard let self, let session else { return }
-            self.currentRouteMode = mode
-            self.currentPreferredRelay = relay
-            for (_, w) in self.displayWindows {
-                w.routeModePref = mode
-                w.preferredRelay = relay
-            }
-            self.persistCurrentHostSettings(["route_mode": mode, "preferred_relay": relay])
-            session.setRoute(mode: mode, preferredRelay: relay)
-        }
-        win.onTakeControl = { [weak session] kick in
-            session?.takeControl(kick: kick)
-        }
-        win.onUpdateSharedFolders = { [weak self, weak session] folders in
-            guard let self, let session else { return }
-            self.currentSharedFolders = folders
-            for (_, w) in self.displayWindows { w.sharedFolders = folders }
-            self.persistCurrentHostSettings(["shared_folders": folders])
-            if let data = try? JSONSerialization.data(withJSONObject: folders),
-               let json = String(data: data, encoding: .utf8) {
-                session.updateSharedFolders(json: json)
-            }
-        }
-        if slot == 0 {
-            win.onWindowBackingSizeChanged = { [weak self, weak session] w, h in
-                guard let self, let session, self.currentVdCount > 0 else { return }
-                guard w >= 640, h >= 480 else { return }
-                if self.lastSentVirtualSize == (w, h) { return }
-                self.virtualResizeTimer?.invalidate()
-                self.virtualResizeTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self, weak session] _ in
-                    guard let self, let session, self.currentVdCount > 0 else { return }
-                    self.lastSentVirtualSize = (w, h)
-                    session.setDisplaySetup(
-                        vdCount: self.currentVdCount,
-                        physicalOff: self.currentPhysicalOff,
-                        blockInput: self.currentBlockInput,
-                        vdWidth: w,
-                        vdHeight: h
-                    )
-                }
-            }
-        }
-        let dec = VideoToolboxDecoder()
-        var loggedFirstDecode = false
-        dec.onError = { msg in
-            ClientLogger.log("[NyaVideo slot=\(slot)] decode error: \(msg)")
-        }
-        dec.onFrameDecoded = { [weak self, weak win] pb, hdr in
-            if !loggedFirstDecode {
-                loggedFirstDecode = true
-                ClientLogger.log("[NyaVideo slot=\(slot)] first frame decoded: \(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb)) hdr=\(hdr)")
-            }
-            if let self {
-                self.statsLock.lock()
-                self.decodedFramesThisSec += 1
-                self.statsLock.unlock()
-            }
-            win?.videoView.present(pixelBuffer: pb, hdr: hdr)
-        }
-        displayWindows[slot] = win
-        decoders[slot] = dec
-        for (_, cs) in sessionCursorShapes {
-            win.updateCursorShape(id: cs.id, width: cs.width, height: cs.height, hotX: cs.hotX, hotY: cs.hotY, rgba: cs.rgba)
-        }
-        if let st = sessionCursorStates[slot] {
-            win.updateCursorState(shapeId: st.shapeId, visible: st.visible)
-        }
-        win.showWindow(nil)
-        win.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        // Request a fresh keyframe once the decoder & window are ready.
-        session.requestKeyframe(slot: slot)
+        ctrl.stop(notifyCoordinator: false)
+        reconcileAfterSessionRemoved(removedId: id)
     }
 
-    private func startSessionLoops(session: NyaSessionClient, address: String, swapCmdCtrl: Bool) {
-        // Event poll loop: stay alive as long as this session is the active session.
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            while true {
-                guard let self, self.activeSession === session else { break }
-                guard let evJson = session.pollEvent(timeoutMs: 100) else { continue }
-                guard let data = evJson.data(using: .utf8),
-                      let ev = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let type = ev["type"] as? String else { continue }
-                DispatchQueue.main.async {
-                    guard self.activeSession === session else { return }
-                    self.handleSessionEvent(type: type, ev: ev, session: session, address: address, swapCmdCtrl: swapCmdCtrl)
-                }
+    private func handleSessionEnded(id: UUID) {
+        sessions.removeValue(forKey: id)
+        sessionOrder.removeAll { $0 == id }
+        if pendingSessionId == id {
+            pendingSessionId = nil
+        }
+        reconcileAfterSessionRemoved(removedId: id)
+    }
+
+    private func reconcileAfterSessionRemoved(removedId: UUID) {
+        if sessions.isEmpty {
+            focusedSessionId = nil
+            gamepad.setTargetSession(nil)
+            gamepad.stop()
+        } else if focusedSessionId == removedId {
+            if let next = orderedSessions().first(where: { $0.hasKeyWindow() }) ?? orderedSessions().last {
+                activateSessionFocus(next.id)
             }
         }
-
-        // Video pull loop
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            var buf = Data(count: 2 * 1024 * 1024)
-            var meta = NyaVideoFrameMeta()
-            while true {
-                let rc = session.nextVideo(into: &buf, meta: &meta, timeoutMs: 50)
-                if rc == -1 { break }
-                if rc == 0 { continue }
-                if rc == -2 {
-                    buf = Data(count: Int(meta.length) + 4096)
-                    continue
-                }
-                let payload = buf.prefix(Int(rc))
-                if let dec = self?.decoders[meta.slot] {
-                    let t0 = CFAbsoluteTimeGetCurrent()
-                    dec.decode(payload: Data(payload), codec: meta.codec, chroma: meta.chroma, hdr: meta.hdr)
-                    let elapsedMs = Float((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
-                    if let self {
-                        self.statsLock.lock()
-                        self.lastDecodeMs = elapsedMs
-                        self.statsLock.unlock()
-                    }
-                }
-            }
-        }
-
-        // Audio pull loop
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            var buf = Data(count: 4096)
-            while true {
-                let rc = session.nextAudio(into: &buf, timeoutMs: 25)
-                if rc == -1 { break }
-                if rc > 0 {
-                    self?.audioEngine?.enqueueDatagram(Data(buf.prefix(Int(rc))))
-                }
-            }
+        if !appStopping {
+            syncActiveSessionsToWeb()
         }
     }
 
-    private func handleSessionEvent(type: String, ev: [String: Any], session: NyaSessionClient, address: String, swapCmdCtrl: Bool) {
-        switch type {
-        case "connected":
-            let actualAddr = ev["address"] as? String ?? address
-            let serverName = ev["server_name"] as? String ?? actualAddr
-            let fp = ev["fingerprint"] as? String ?? ""
-            let via = ev["transport"] as? String ?? "udp"
-            let pathLabel = ev["path_label"] as? String ?? via.uppercased()
-            let pathShort = ev["path_short"] as? String ?? pathLabel
-            let relayServer = ev["relay_server"] as? String ?? ""
-            let p2pFallbackNotice = ev["p2p_fallback_notice"] as? String ?? ""
-            let directAddr = ev["direct_addr"] as? String ?? ""
-            self.currentSessionAddress = actualAddr
-            self.currentActiveTransport = via
-            self.currentActivePathLabel = pathLabel
-            self.currentActivePathShort = pathShort
-            self.currentActiveRelayServer = relayServer
-            self.currentSessionTitle = serverName
-            let reqObj: [String: Any] = [
-                "address": actualAddr,
-                "server_name": serverName,
-                "fingerprint": fp,
-                "direct_addr": directAddr,
-            ]
-            if let reqData = try? JSONSerialization.data(withJSONObject: reqObj),
-               let reqJson = String(data: reqData, encoding: .utf8) {
-                let rawState = appClient.call(cmd: "record_connected", argsJson: reqJson)
-                if let sd = rawState.data(using: .utf8),
-                   let parsed = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
-                   let stateObj = parsed["data"] {
-                    launcher.emit(event: "state", payload: stateObj)
-                }
-            }
-            launcher.emit(event: "connect", payload: ["phase": "idle"])
-            if displayWindows[0] == nil {
-                openDisplayWindow(slot: 0, title: serverName, session: session, swapCmdCtrl: swapCmdCtrl)
-            }
-            for (_, w) in displayWindows {
-                w.updateTransport(via, pathLabel: pathLabel, pathShort: pathShort, relayServer: relayServer)
-                w.updateReconnectBanner(attempt: 0, reason: "")
-                if !p2pFallbackNotice.isEmpty {
-                    w.showNotice(p2pFallbackNotice)
-                }
-            }
-        case "reconnecting":
-            let attempt = ev["attempt"] as? Int ?? 1
-            let reason = ev["reason"] as? String ?? ""
-            for (_, w) in displayWindows {
-                w.updateReconnectBanner(attempt: attempt, reason: reason)
-            }
-        case "session_role":
-            let controlling = ev["controlling"] as? Bool ?? true
-            let controller = ev["controller"] as? String ?? ""
-            let viewers = ev["viewers"] as? [String] ?? []
-            for (_, w) in displayWindows {
-                w.updateSessionRole(controlling: controlling, controller: controller, viewers: viewers)
-            }
-        case "need_pairing_code":
-            let label = ev["label"] as? String ?? address
-            launcher.emit(event: "connect", payload: ["phase": "pairing", "label": label])
-        case "verify_fingerprint":
-            let label = ev["label"] as? String ?? address
-            let fp = ev["fingerprint"] as? String ?? ""
-            launcher.emit(event: "connect", payload: ["phase": "verify", "label": label, "fingerprint": fp])
-        case "session_info":
-            let vdAvail = ev["virtual_display_available"] as? Bool ?? false
-            let micDev = ev["mic_device"] as? String ?? ""
-            self.currentVirtualDisplayAvailable = vdAvail
-            self.currentMicDevice = micDev
-            if let arr = ev["displays"] as? [[String: Any]] {
-                let items = parseDisplayItems(arr)
-                self.currentDisplays = items
-                for (_, w) in displayWindows {
-                    w.updateSessionInfo(displays: items, virtualDisplayAvailable: vdAvail, micDevice: micDev)
-                }
-            }
-        case "display_changed":
-            if let arr = ev["displays"] as? [[String: Any]] {
-                let items = parseDisplayItems(arr)
-                self.currentDisplays = items
-                for (_, w) in displayWindows { w.updateDisplays(items) }
-                if pendingOpenNewVirtualWindow {
-                    let activeIds = Set(displayWindows.values.map { $0.activeDisplayId })
-                    if let newVirt = items.last(where: { $0.isVirtual && !activeIds.contains($0.id) }) {
-                        pendingOpenNewVirtualWindow = false
-                        var nextSlot: UInt32 = 1
-                        while displayWindows[nextSlot] != nil { nextSlot += 1 }
-                        openDisplayWindow(slot: nextSlot, title: currentSessionTitle, session: session, swapCmdCtrl: swapCmdCtrl)
-                        session.switchDisplay(slot: nextSlot, displayId: newVirt.id)
-                    }
-                }
-            }
-        case "cursor_shape":
-            if let id = ev["id"] as? Int,
-               let w = ev["width"] as? Int,
-               let h = ev["height"] as? Int,
-               let hx = ev["hot_x"] as? Int,
-               let hy = ev["hot_y"] as? Int,
-               let b64 = ev["rgba_b64"] as? String,
-               let rgba = Data(base64Encoded: b64) {
-                let uid = UInt32(truncatingIfNeeded: id)
-                if sessionCursorShapes.count >= 256 && sessionCursorShapes[uid] == nil {
-                    sessionCursorShapes.removeAll(keepingCapacity: true)
-                }
-                sessionCursorShapes[uid] = CachedCursorShape(id: uid, width: w, height: h, hotX: hx, hotY: hy, rgba: rgba)
-                for (_, win) in displayWindows {
-                    win.updateCursorShape(id: uid, width: w, height: h, hotX: hx, hotY: hy, rgba: rgba)
-                }
-            }
-        case "cursor_state":
-            let slot = UInt32(ev["slot"] as? Int ?? 0)
-            let shapeId = UInt32(truncatingIfNeeded: ev["shape_id"] as? Int ?? 0)
-            let visible = ev["visible"] as? Bool ?? true
-            sessionCursorStates[slot] = (shapeId, visible)
-            displayWindows[slot]?.updateCursorState(shapeId: shapeId, visible: visible)
-        case "stream_started":
-            let slot = UInt32(ev["slot"] as? Int ?? 0)
-            if displayWindows[slot] == nil {
-                openDisplayWindow(slot: slot, title: currentSessionTitle.isEmpty ? address : currentSessionTitle, session: session, swapCmdCtrl: swapCmdCtrl)
-            }
-            let displayId = UInt32(ev["display_id"] as? Int ?? 0)
-            let width = ev["width"] as? Int ?? 0
-            let height = ev["height"] as? Int ?? 0
-            let codec = ev["codec"] as? Int ?? 1
-            let enc = ev["encoder_name"] as? String ?? ""
-            let hdr = ev["hdr"] as? Bool ?? false
-            let mode = ev["mode"] as? Int ?? 1
-            displayWindows[slot]?.updateStreamStarted(
-                displayId: displayId,
-                width: width,
-                height: height,
-                codec: codec,
-                encoderName: enc,
-                hdr: hdr,
-                mode: mode
-            )
-        case "clipboard_text":
-            if let text = ev["text"] as? String { clipboard?.applyRemoteText(text) }
-        case "clipboard_image":
-            if let b64 = ev["dib_b64"] as? String, let dib = Data(base64Encoded: b64) {
-                clipboard?.applyRemoteDibImage(dib)
-            }
-        case "print_pdf":
-            if let path = ev["path"] as? String {
-                PrintHandler.handle(pdfUrl: URL(fileURLWithPath: path), mode: currentPrintMode)
-            }
-        case "file_progress":
-            let tid = (ev["transfer_id"] as? NSNumber)?.uint64Value ?? 0
-            let dir = ev["direction"] as? String ?? "recv"
-            let name = ev["name"] as? String ?? "文件"
-            let done = (ev["done"] as? NSNumber)?.uint64Value ?? 0
-            let total = (ev["total"] as? NSNumber)?.uint64Value ?? 0
-            let finished = ev["finished"] as? Bool ?? false
-            let ok = ev["ok"] as? Bool ?? true
-            displayWindows[0]?.updateFileProgress(
-                transferId: tid,
-                direction: dir,
-                name: name,
-                done: done,
-                total: total,
-                finished: finished,
-                ok: ok
-            )
-        case "folder_mount_status":
-            let mounted = ev["mounted"] as? Bool ?? false
-            let mp = ev["mount_point"] as? String ?? ""
-            let msg = ev["message"] as? String ?? ""
-            let note = mounted ? "已挂载至 \(mp)" : (msg.isEmpty ? "未挂载" : msg)
-            self.currentFolderMountNote = note
-            for (_, w) in displayWindows { w.folderMountNote = note }
-        case "file_received":
-            if let name = ev["name"] as? String {
-                let purpose = ev["purpose"] as? Int ?? 1
-                if purpose == 2, let path = ev["path"] as? String {
-                    clipboard?.applyRemoteFiles([path])
-                    launcher.emit(event: "notice", payload: ["kind": "ok", "text": "已同步剪贴板文件，可直接 ⌘V 粘贴：\(name)"])
-                } else {
-                    launcher.emit(event: "notice", payload: ["kind": "ok", "text": "已接收文件：\(name)"])
-                }
-            }
-        case "file_sent":
-            if let name = ev["name"] as? String, let ok = ev["ok"] as? Bool {
-                launcher.emit(event: "notice", payload: ["kind": ok ? "ok" : "error", "text": ok ? "已发送文件：\(name)" : "发送失败：\(name)"])
-            }
-        case "gamepad_rumble":
-            let idx = UInt32(ev["index"] as? Int ?? 0)
-            let large = UInt32(ev["large_motor"] as? Int ?? 0)
-            let small = UInt32(ev["small_motor"] as? Int ?? 0)
-            gamepad?.rumble(index: idx, largeMotor: large, smallMotor: small)
-        case "file_offer":
-            let tid = (ev["transfer_id"] as? NSNumber)?.uint64Value ?? 0
-            let topPaths = ev["top_paths"] as? [String] ?? []
-            if tid != 0, !topPaths.isEmpty {
-                clipboard?.registerPromisedFileOffer(transferId: tid, topLevelTargetPaths: topPaths)
-            }
-        case "pong":
-            if let rtt = ev["rtt_ms"] as? Double {
-                for (_, w) in displayWindows { w.updateRtt(rttMs: rtt) }
-            }
-        case "server_stats":
-            let slot = UInt32(ev["slot"] as? Int ?? 0)
-            let fps = ev["fps"] as? Int ?? 0
-            let kbps = ev["bitrate_kbps"] as? Int ?? 0
-            let targetKbps = ev["target_kbps"] as? Int ?? 0
-            let encP50 = ev["encode_ms_p50"] as? Double ?? 0
-            let encP99 = ev["encode_ms_p99"] as? Double ?? 0
-            let capP50 = ev["capture_ms_p50"] as? Double ?? 0
-            let rtt = ev["path_rtt_ms"] as? Double ?? 0
-            let loss = ev["path_loss_pct"] as? Double ?? 0
-            let fec = ev["fec_percent"] as? Int ?? 0
-            let bitrateNote = ev["bitrate_note"] as? String ?? ""
-            let note = ev["capture_note"] as? String ?? ""
-            displayWindows[slot]?.updateStats(
-                fps: fps,
-                bitrateKbps: kbps,
-                targetKbps: targetKbps,
-                encodeMsP50: encP50,
-                encodeMsP99: encP99,
-                captureMsP50: capP50,
-                rttMs: rtt,
-                lossPct: loss,
-                fecPercent: fec,
-                bitrateNote: bitrateNote,
-                captureNote: note
-            )
-        case "disconnected":
-            launcher.emit(event: "connect", payload: ["phase": "idle"])
-            if let reason = ev["reason"] as? String, !reason.isEmpty {
-                launcher.emit(event: "notice", payload: ["kind": "error", "text": reason])
-            }
-            stopSession()
-        default:
-            break
+    private func stopAllSessions() {
+        pendingSessionId = nil
+        let all = orderedSessions()
+        sessions.removeAll()
+        sessionOrder.removeAll()
+        focusedSessionId = nil
+        gamepad.setTargetSession(nil)
+        gamepad.stop()
+        for ctrl in all {
+            ctrl.stop(notifyCoordinator: false)
+        }
+        if !appStopping {
+            syncActiveSessionsToWeb()
         }
     }
+
+    // MARK: - App Event Loop & Menu Bar
 
     private func startAppEventLoop() {
         guard let client = self.appClient else { return }
@@ -945,7 +714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             launchDetachedUpdateHud(statusFile: sf, from: fromVer, to: toVer)
                         }
                         self.appStopping = true
-                        self.stopSession()
+                        self.stopAllSessions()
                         self.hostService.lock()
                         self.launcher.closeToTray = false
                         NSApp.terminate(nil)
@@ -957,49 +726,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func persistCurrentHostSettings(_ patch: [String: Any]) {
-        guard !currentSessionAddress.isEmpty else { return }
-        for (k, v) in patch {
-            currentHostSettings[k] = v
-        }
-        let reqObj: [String: Any] = [
-            "address": currentSessionAddress,
-            "defaults": currentHostSettings,
-        ]
-        guard let reqData = try? JSONSerialization.data(withJSONObject: reqObj),
-              let reqJson = String(data: reqData, encoding: .utf8) else { return }
-        let rawState = appClient.call(cmd: "save_defaults", argsJson: reqJson)
-        if let sd = rawState.data(using: .utf8),
-           let parsed = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
-           let stateObj = parsed["data"] {
-            launcher.emit(event: "state", payload: stateObj)
-        }
-    }
-
-    private func parseDisplayItems(_ arr: [[String: Any]]) -> [RemoteDisplayItem] {
-        return arr.map { d in
-            RemoteDisplayItem(
-                id: UInt32(d["id"] as? Int ?? 0),
-                name: d["name"] as? String ?? "",
-                width: d["width"] as? Int ?? 0,
-                height: d["height"] as? Int ?? 0,
-                refreshHz: d["refresh_hz"] as? Int ?? 60,
-                primary: d["primary"] as? Bool ?? false,
-                hdr: d["hdr"] as? Bool ?? false,
-                isVirtual: d["is_virtual"] as? Bool ?? false,
-                virtualIndex: UInt32(d["virtual_index"] as? Int ?? 0)
-            )
-        }
-    }
-
-    private var isStoppingSession = false
-
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
         // App menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "NyaRemoteControl")
+        let showMainAppItem = NSMenuItem(title: "打开主界面", action: #selector(showLauncherWindow), keyEquivalent: "0")
+        showMainAppItem.target = self
+        appMenu.addItem(showMainAppItem)
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏 NyaRemoteControl", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 NyaRemoteControl", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -1021,44 +757,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
-        // Window menu
+        // Window menu (bound to NSApp.windowsMenu so macOS auto-populates all open windows & native tab items)
         let winMenuItem = NSMenuItem()
         let winMenu = NSMenu(title: "窗口")
+        let homeWinItem = NSMenuItem(title: "主界面 (NyaRemoteControl)", action: #selector(showLauncherWindow), keyEquivalent: "0")
+        homeWinItem.target = self
+        winMenu.addItem(homeWinItem)
+        winMenu.addItem(.separator())
         winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        winMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         winMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        winMenu.addItem(.separator())
+        let mergeTabsItem = NSMenuItem(title: "合并所有远程窗口为标签页", action: #selector(mergeAllRemoteWindowsToTabs), keyEquivalent: "")
+        mergeTabsItem.target = self
+        winMenu.addItem(mergeTabsItem)
+        winMenu.addItem(withTitle: "前置全部窗口", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
         winMenuItem.submenu = winMenu
         mainMenu.addItem(winMenuItem)
 
         NSApp.mainMenu = mainMenu
-    }
-
-    private func stopSession() {
-        guard !isStoppingSession else { return }
-        isStoppingSession = true
-        defer { isStoppingSession = false }
-
-        virtualResizeTimer?.invalidate()
-        virtualResizeTimer = nil
-        clientStatsTimer?.invalidate()
-        clientStatsTimer = nil
-        lastSentVirtualSize = (0, 0)
-        sessionCursorShapes.removeAll()
-        sessionCursorStates.removeAll()
-
-        clipboard?.stop(); clipboard = nil
-        gamepad?.stop(); gamepad = nil
-        audioEngine?.stop(); audioEngine = nil
-        activeSession?.stop(); activeSession = nil
-
-        let currentDecoders = decoders
-        decoders.removeAll()
-        for (_, d) in currentDecoders { d.invalidate() }
-
-        let currentWindows = displayWindows
-        displayWindows.removeAll()
-        for (_, w) in currentWindows {
-            w.onDisconnect = nil
-            w.close()
-        }
+        NSApp.windowsMenu = winMenu
     }
 }
