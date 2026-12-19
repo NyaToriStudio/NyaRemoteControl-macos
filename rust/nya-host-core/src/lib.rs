@@ -32,6 +32,7 @@ pub mod agent_tag {
     pub const AGENT_HELLO_JSON: u8 = 9;
     pub const PASTE_REQUEST_JSON: u8 = 19;
     pub const MOUNT_STATUS_JSON: u8 = 24;
+    pub const CARET_STATE: u8 = 25;
 
     // Daemon -> Agent
     pub const START_CAPTURE: u8 = 10;

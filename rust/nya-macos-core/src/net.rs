@@ -46,6 +46,7 @@ fn macos_features(cfg: &StartConfig) -> Vec<u32> {
         Feature::Print as u32,
         Feature::TextInput as u32,
         Feature::TcpFiles as u32,
+        Feature::ImeCaret as u32,
     ];
     if cfg.has_444 {
         f.push(Feature::Yuv444 as u32);
@@ -603,6 +604,17 @@ async fn run_once(
                                             "x": st.x,
                                             "y": st.y,
                                             "slot": st.slot,
+                                        }));
+                                    }
+                                    Some(pb::cursor_msg::Msg::Caret(ct)) => {
+                                        sh.emit(json!({
+                                            "type": "caret_state",
+                                            "visible": ct.visible,
+                                            "x": ct.x,
+                                            "y": ct.y,
+                                            "width": ct.width,
+                                            "height": ct.height,
+                                            "slot": ct.slot,
                                         }));
                                     }
                                     None => {}

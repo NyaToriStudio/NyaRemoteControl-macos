@@ -549,6 +549,10 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             guard let self, self.controlling, !text.isEmpty else { return }
             self.session.sendText(text)
         }
+        root.videoRectProvider = { [weak self] in
+            guard let self else { return .zero }
+            return self.videoView.convert(self.videoView.videoRectInBounds(), to: self.rootView)
+        }
         root.onMouseMove = { [weak self] pt, dx, dy in
             guard let self else { return }
             self.handleTopEdgeHover(pointInRoot: pt)
@@ -1226,6 +1230,18 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
+    func updateCaretState(visible: Bool, x: UInt32, y: UInt32, width: UInt32, height: UInt32) {
+        DispatchQueue.main.async {
+            self.rootView.remoteCaret = RemoteInputContainerView.RemoteCaret(
+                visible: visible,
+                x: x,
+                y: y,
+                width: width,
+                height: height
+            )
+        }
+    }
+
     // MARK: - Menus (Windows Parity)
 
     private func popupMenu(_ menu: NSMenu, below button: NSButton) {
@@ -1803,7 +1819,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         UserDefaults.standard.set(localImeEnabled, forKey: "nya.localImeEnabled")
         rootView.localImeEnabled = localImeEnabled
         if !localImeEnabled {
-            rootView.unmarkText()
+            rootView.resetImeSessionState()
         }
     }
 
@@ -1986,6 +2002,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        rootView.resetImeSessionState()
         session.sendReleaseAll()
     }
 
@@ -2010,6 +2027,14 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 /// Captures keyboard, optional macOS IME (`NSTextInputClient`), mouse, scroll,
 /// session hotkeys, and drag-and-drop file events over the video view.
 final class RemoteInputContainerView: NSView, NSTextInputClient {
+    struct RemoteCaret {
+        var visible: Bool
+        var x: UInt32      // normalized 0..65535 left edge
+        var y: UInt32      // normalized 0..65535 top edge
+        var width: UInt32  // normalized 0..65535 width
+        var height: UInt32 // normalized 0..65535 line height
+    }
+
     var onHotkey: ((UInt16) -> Bool)?
     var onKeyEvent: ((UInt16, Bool) -> Void)?
     var onTextInput: ((String) -> Void)?
@@ -2017,13 +2042,19 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
     var onMouseButton: ((UInt32, Bool) -> Void)?
     var onWheel: ((Int32, Int32) -> Void)?
     var onFilesDropped: (([String]) -> Void)?
+    var videoRectProvider: (() -> NSRect)?
     var localImeEnabled: Bool = false
+    var remoteCaret = RemoteCaret(visible: false, x: 0, y: 0, width: 0, height: 0)
 
     private var markedString = NSMutableAttributedString()
     private var markedRangeStorage = NSRange(location: NSNotFound, length: 0)
     private var selectedRangeStorage = NSRange(location: 0, length: 0)
     private var lastImeKeyCode: UInt16?
     private var imeHandledCurrentKey = false
+    private var inInterpretKeyEvents = false
+    private var imeSuppressedKeyCodes: Set<UInt16> = []
+    private var lastClickPointInView: NSPoint?
+    private var lastMousePointInView: NSPoint?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -2034,6 +2065,14 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
+    func resetImeSessionState() {
+        if hasMarkedText() {
+            inputContext?.discardMarkedText()
+        }
+        unmarkText()
+        imeSuppressedKeyCodes.removeAll()
+    }
+
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection([.control, .option, .shift])
         if mods == [.control, .option, .shift], onHotkey?(event.keyCode) == true {
@@ -2042,18 +2081,32 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
         if localImeEnabled {
             let hasShortcutMod = !event.modifierFlags.intersection([.command, .control]).isEmpty
             if !hasShortcutMod {
+                let wasComposing = hasMarkedText()
                 lastImeKeyCode = event.keyCode
                 imeHandledCurrentKey = false
+                inInterpretKeyEvents = true
                 interpretKeyEvents([event])
-                if imeHandledCurrentKey || hasMarkedText() {
+                inInterpretKeyEvents = false
+                // Swallow the physical key if the IME handled it (insertText / setMarkedText /
+                // unmarkText), if composition is still active, or if composition was active
+                // before this key (e.g. Backspace deleting the last preedit character or Esc
+                // cancelling composition) so it never leaks to the remote input field.
+                if imeHandledCurrentKey || hasMarkedText() || wasComposing {
+                    imeSuppressedKeyCodes.insert(event.keyCode)
                     return
                 }
             }
         }
+        // Clear any stale suppression (e.g. held Backspace transitioning from IME into remote)
+        // so the eventual keyUp is always paired with this forwarded keyDown.
+        imeSuppressedKeyCodes.remove(event.keyCode)
         onKeyEvent?(event.keyCode, true)
     }
 
     override func keyUp(with event: NSEvent) {
+        if imeSuppressedKeyCodes.remove(event.keyCode) != nil {
+            return
+        }
         if localImeEnabled && hasMarkedText() {
             return
         }
@@ -2071,10 +2124,13 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
         } else {
             return
         }
+        let hadMarked = hasMarkedText()
         unmarkText()
         if !text.isEmpty {
             imeHandledCurrentKey = true
             onTextInput?(text)
+        } else if hadMarked {
+            imeHandledCurrentKey = true
         }
     }
 
@@ -2083,20 +2139,29 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
             markedString = NSMutableAttributedString(attributedString: attr)
         } else if let s = string as? String {
             markedString = NSMutableAttributedString(string: s)
+        } else {
+            markedString = NSMutableAttributedString()
         }
         if markedString.length > 0 {
             markedRangeStorage = NSRange(location: 0, length: markedString.length)
             selectedRangeStorage = selectedRange
             imeHandledCurrentKey = true
         } else {
+            // Deleting the last preedit character or cancelling composition calls setMarkedText("")
+            // and exits composition; still mark the key as consumed by the IME.
+            imeHandledCurrentKey = true
             unmarkText()
         }
     }
 
     func unmarkText() {
+        let hadMarked = hasMarkedText()
         markedString = NSMutableAttributedString()
         markedRangeStorage = NSRange(location: NSNotFound, length: 0)
         selectedRangeStorage = NSRange(location: 0, length: 0)
+        if inInterpretKeyEvents && hadMarked {
+            imeHandledCurrentKey = true
+        }
     }
 
     func selectedRange() -> NSRange { selectedRangeStorage }
@@ -2104,24 +2169,57 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
     func hasMarkedText() -> Bool { markedRangeStorage.location != NSNotFound && markedRangeStorage.length > 0 }
 
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        nil
+        guard hasMarkedText(), range.location != NSNotFound else { return nil }
+        let len = markedString.length
+        guard range.location < len else { return nil }
+        let clampedLen = min(range.length, len - range.location)
+        let actual = NSRange(location: range.location, length: clampedLen)
+        actualRange?.pointee = actual
+        return markedString.attributedSubstring(from: actual)
     }
 
     func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
 
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
         guard let win = window else { return .zero }
-        let localPt = NSPoint(x: bounds.midX - 60, y: 80)
-        let winPt = convert(localPt, to: nil)
-        let screenPt = win.convertPoint(toScreen: winPt)
-        return NSRect(origin: screenPt, size: NSSize(width: 120, height: 24))
+
+        let anchorRect: NSRect
+        if remoteCaret.visible,
+           let vRect = videoRectProvider?(),
+           vRect.width > 16, vRect.height > 16 {
+            // Priority 1: Exact remote text caret reported by the host (normalized 0..65535, top-down).
+            let nx = CGFloat(min(remoteCaret.x, 65535)) / 65535.0
+            let ny = CGFloat(min(remoteCaret.y, 65535)) / 65535.0
+            let nw = CGFloat(min(remoteCaret.width, 65535)) / 65535.0
+            let nh = CGFloat(min(remoteCaret.height, 65535)) / 65535.0
+            let vx = vRect.minX + nx * vRect.width
+            let vw = max(2.0, min(vRect.width, nw * vRect.width))
+            let vh = max(16.0, min(64.0, nh * vRect.height))
+            let vTop = vRect.minY + (1.0 - ny) * vRect.height
+            anchorRect = NSRect(x: vx, y: vTop - vh, width: vw, height: vh)
+        } else if let pt = lastClickPointInView ?? lastMousePointInView {
+            // Priority 2/3: Fallback to last mouse click (or pointer) position in view.
+            anchorRect = NSRect(x: pt.x, y: pt.y - 12, width: 2, height: 22)
+        } else {
+            // Priority 4: Default bottom-center of the remote display window.
+            anchorRect = NSRect(x: bounds.midX - 60, y: 80, width: 120, height: 24)
+        }
+
+        let safe = bounds.insetBy(dx: 8, dy: 8)
+        let clampedX = safe.width > 0 ? max(safe.minX, min(safe.maxX - 2, anchorRect.origin.x)) : anchorRect.origin.x
+        let clampedY = safe.height > 0 ? max(safe.minY, min(safe.maxY - anchorRect.height, anchorRect.origin.y)) : anchorRect.origin.y
+        let clamped = NSRect(x: clampedX, y: clampedY, width: anchorRect.width, height: anchorRect.height)
+
+        let winRect = convert(clamped, to: nil)
+        return win.convertToScreen(winRect)
     }
 
     func characterIndex(for point: NSPoint) -> Int { 0 }
 
     override func doCommand(by selector: Selector) {
-        // Non-character command keys (Enter, Backspace, Tab, Arrows, Esc) fall back to physical scancodes.
-        imeHandledCurrentKey = false
+        // Non-character command keys (Enter, Backspace, Tab, Arrows, Esc) fall back to
+        // physical scancodes when not composing. Do not reset imeHandledCurrentKey here
+        // in case the IME already processed composition during this keyDown.
     }
     override func flagsChanged(with event: NSEvent) {
         let down: Bool
@@ -2138,13 +2236,24 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
 
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
+        lastMousePointInView = p
         onMouseMove?(p, event.deltaX, event.deltaY)
     }
     override func mouseDragged(with event: NSEvent) { mouseMoved(with: event) }
     override func rightMouseDragged(with event: NSEvent) { mouseMoved(with: event) }
     override func otherMouseDragged(with event: NSEvent) { mouseMoved(with: event) }
 
-    override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self); onMouseButton?(1, true) }
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        lastClickPointInView = p
+        lastMousePointInView = p
+        if localImeEnabled && hasMarkedText() {
+            inputContext?.discardMarkedText()
+            unmarkText()
+        }
+        window?.makeFirstResponder(self)
+        onMouseButton?(1, true)
+    }
     override func mouseUp(with event: NSEvent) { onMouseButton?(1, false) }
     override func rightMouseDown(with event: NSEvent) { onMouseButton?(2, true) }
     override func rightMouseUp(with event: NSEvent) { onMouseButton?(2, false) }

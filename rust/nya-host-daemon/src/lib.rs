@@ -105,6 +105,7 @@ struct DaemonState {
     cursor_tx: broadcast::Sender<pb::CursorMsg>,
     cursor_shapes: HashMap<u32, pb::CursorShape>,
     last_cursor_state: Option<pb::CursorState>,
+    last_caret_states: HashMap<u32, pb::CaretState>,
     displays: Vec<pb::DisplayInfo>,
     file_expected: Arc<filechan::Expected>,
     transfer_hub: Arc<transfer::TransferHub>,
@@ -413,6 +414,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         cursor_tx,
         cursor_shapes: HashMap::new(),
         last_cursor_state: None,
+        last_caret_states: HashMap::new(),
         displays: vec![pb::DisplayInfo {
             id: 0,
             name: "Mac Display".into(),
@@ -774,6 +776,27 @@ async fn handle_agent_connection(state: Arc<Mutex<DaemonState>>, stream: UnixStr
                     msg: Some(cursor_msg::Msg::State(cs)),
                 });
             }
+            agent_tag::CARET_STATE if buf.len() >= 21 => {
+                let visible = buf[0] != 0;
+                let x = u32::from_le_bytes(buf[1..5].try_into().unwrap());
+                let y = u32::from_le_bytes(buf[5..9].try_into().unwrap());
+                let width = u32::from_le_bytes(buf[9..13].try_into().unwrap());
+                let height = u32::from_le_bytes(buf[13..17].try_into().unwrap());
+                let slot = u32::from_le_bytes(buf[17..21].try_into().unwrap());
+                let cs = pb::CaretState {
+                    visible,
+                    x,
+                    y,
+                    width,
+                    height,
+                    slot,
+                };
+                let mut st = state.lock().await;
+                st.last_caret_states.insert(slot, cs);
+                let _ = st.cursor_tx.send(pb::CursorMsg {
+                    msg: Some(cursor_msg::Msg::Caret(cs)),
+                });
+            }
             agent_tag::CLIPBOARD_TEXT => {
                 if let Ok(text) = String::from_utf8(buf) {
                     let st = state.lock().await;
@@ -1080,12 +1103,13 @@ async fn handle_quic_client(
     let multi_stream_cap = neg.features.contains(&(pb::Feature::MultiStream as u32));
     let video_dgram_cap = neg.features.contains(&(pb::Feature::VideoDatagram as u32));
     let local_cursor_cap = neg.features.contains(&(pb::Feature::LocalCursor as u32));
+    let ime_caret_cap = neg.features.contains(&(pb::Feature::ImeCaret as u32));
     let tcp_files_cap = neg.features.contains(&(pb::Feature::TcpFiles as u32));
 
     let file_link = Arc::new(files::FileLink::new(conn.clone()));
 
     let (kick_tx, mut kick_rx) = mpsc::unbounded_channel::<String>();
-    let (conn_id, displays, gpus, video_rx, mut audio_rx, mut cursor_rx, cached_shapes, cached_cstate, file_expect, transfer_hub) = {
+    let (conn_id, displays, gpus, video_rx, mut audio_rx, mut cursor_rx, cached_shapes, cached_cstate, cached_carets, file_expect, transfer_hub) = {
         let mut st = state.lock().await;
         let id = st.next_conn_id;
         st.next_conn_id += 1;
@@ -1119,10 +1143,11 @@ async fn handle_quic_client(
         let crx = st.cursor_tx.subscribe();
         let shapes: Vec<pb::CursorShape> = st.cursor_shapes.values().cloned().collect();
         let cstate = st.last_cursor_state;
+        let carets: Vec<pb::CaretState> = st.last_caret_states.values().copied().collect();
         let fexp = (tcp_files_cap && path_kind.is_direct()).then(|| st.file_expected.expect(client_fp));
         let thub = st.transfer_hub.clone();
         st.broadcast_roles();
-        (id, displays, gpus, vrx, arx, crx, shapes, cstate, fexp, thub)
+        (id, displays, gpus, vrx, arx, crx, shapes, cstate, carets, fexp, thub)
     };
 
     // Set up optional high-speed TLS/TCP FileChannel if negotiated.
@@ -1270,8 +1295,8 @@ async fn handle_quic_client(
         })
     };
 
-    // Forward hardware cursor shapes & positions on `stream_type::CURSOR` uni stream.
-    let cursor_task = if local_cursor_cap {
+    // Forward hardware cursor shapes/positions and optional IME caret rects on `stream_type::CURSOR`.
+    let cursor_task = if local_cursor_cap || ime_caret_cap {
         let conn_c = conn.clone();
         Some(tokio::spawn(async move {
             let Ok(mut ctx) = conn_c.open_uni().await else { return };
@@ -1279,17 +1304,33 @@ async fn handle_quic_client(
             if write_varint(&mut ctx, stream_type::CURSOR).await.is_err() {
                 return;
             }
-            for sh in cached_shapes {
-                let m = pb::CursorMsg { msg: Some(cursor_msg::Msg::Shape(sh)) };
-                if write_msg(&mut ctx, &m).await.is_err() {
-                    return;
+            if local_cursor_cap {
+                for sh in cached_shapes {
+                    let m = pb::CursorMsg { msg: Some(cursor_msg::Msg::Shape(sh)) };
+                    if write_msg(&mut ctx, &m).await.is_err() {
+                        return;
+                    }
+                }
+                if let Some(cs) = cached_cstate {
+                    let m = pb::CursorMsg { msg: Some(cursor_msg::Msg::State(cs)) };
+                    let _ = write_msg(&mut ctx, &m).await;
                 }
             }
-            if let Some(cs) = cached_cstate {
-                let m = pb::CursorMsg { msg: Some(cursor_msg::Msg::State(cs)) };
-                let _ = write_msg(&mut ctx, &m).await;
+            if ime_caret_cap {
+                for cs in cached_carets {
+                    let m = pb::CursorMsg { msg: Some(cursor_msg::Msg::Caret(cs)) };
+                    let _ = write_msg(&mut ctx, &m).await;
+                }
             }
             while let Ok(cm) = cursor_rx.recv().await {
+                let allowed = match &cm.msg {
+                    Some(cursor_msg::Msg::Shape(_)) | Some(cursor_msg::Msg::State(_)) => local_cursor_cap,
+                    Some(cursor_msg::Msg::Caret(_)) => ime_caret_cap,
+                    None => false,
+                };
+                if !allowed {
+                    continue;
+                }
                 if write_msg(&mut ctx, &cm).await.is_err() {
                     break;
                 }

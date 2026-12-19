@@ -56,6 +56,7 @@ final class RemoteSessionController {
 
     private var cursorShapes: [UInt32: CachedCursorShape] = [:]
     private var cursorStates: [UInt32: (shapeId: UInt32, visible: Bool)] = [:]
+    private var caretStates: [UInt32: (visible: Bool, x: UInt32, y: UInt32, width: UInt32, height: UInt32)] = [:]
     private var pendingOpenNewVirtualWindow: Bool = false
     private var virtualResizeTimer: Timer?
     private var clientStatsTimer: Timer?
@@ -222,6 +223,7 @@ final class RemoteSessionController {
         lastSentVirtualSize = (0, 0)
         cursorShapes.removeAll()
         cursorStates.removeAll()
+        caretStates.removeAll()
 
         clipboard?.stop()
         clipboard = nil
@@ -531,6 +533,9 @@ final class RemoteSessionController {
         if let st = cursorStates[slot] {
             win.updateCursorState(shapeId: st.shapeId, visible: st.visible)
         }
+        if let ct = caretStates[slot] {
+            win.updateCaretState(visible: ct.visible, x: ct.x, y: ct.y, width: ct.width, height: ct.height)
+        }
 
         onWindowOpened?(win, slot)
         session.requestKeyframe(slot: slot)
@@ -696,6 +701,16 @@ final class RemoteSessionController {
             let visible = ev["visible"] as? Bool ?? true
             cursorStates[slot] = (shapeId, visible)
             displayWindows[slot]?.updateCursorState(shapeId: shapeId, visible: visible)
+
+        case "caret_state":
+            let slot = UInt32(ev["slot"] as? Int ?? 0)
+            let visible = ev["visible"] as? Bool ?? false
+            let x = UInt32(clamping: ev["x"] as? Int ?? 0)
+            let y = UInt32(clamping: ev["y"] as? Int ?? 0)
+            let width = UInt32(clamping: ev["width"] as? Int ?? 0)
+            let height = UInt32(clamping: ev["height"] as? Int ?? 0)
+            caretStates[slot] = (visible, x, y, width, height)
+            displayWindows[slot]?.updateCaretState(visible: visible, x: x, y: y, width: width, height: height)
 
         case "stream_started":
             let slot = UInt32(ev["slot"] as? Int ?? 0)

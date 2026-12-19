@@ -76,6 +76,7 @@ let bridge = DaemonBridge(socketPath: agentSock)
 let injector = InputInjector()
 let privacy = VirtualDisplayAndPrivacy()
 let cursor = CursorCapturer()
+let caretTracker = CaretTracker()
 let clipboard = HostClipboardMonitor()
 let virtualMic = VirtualMicPlayer()
 
@@ -174,6 +175,7 @@ func refreshCursorSlots() {
     }
     pipelineLock.unlock()
     cursor.updateSlots(active)
+    caretTracker.updateSlots(active)
 }
 
 func boundsForSlot(_ slot: UInt8) -> CGRect {
@@ -191,8 +193,13 @@ cursor.onCursorState = { shapeId, visible, x, y, slot in
     bridge.sendCursorState(shapeId: shapeId, visible: visible, x: x, y: y, slot: slot)
 }
 
+caretTracker.onCaretState = { visible, x, y, width, height, slot in
+    bridge.sendCaretState(visible: visible, x: x, y: y, width: width, height: height, slot: slot)
+}
+
 bridge.onConnected = {
     cursor.resetCache()
+    caretTracker.resetCache()
     reportDisplaysAndHello()
 }
 
@@ -414,6 +421,9 @@ bridge.onInputEvent = { ev in
         let btn = UInt32(clamping: ev["button"] as? Int ?? 1)
         let down = ev["down"] as? Bool ?? false
         injector.mouseButton(btn, down: down)
+        if !down {
+            caretTracker.poke()
+        }
     case "wheel":
         let dx = Int32(clamping: ev["dx"] as? Int ?? 0)
         let dy = Int32(clamping: ev["dy"] as? Int ?? 0)
@@ -423,9 +433,13 @@ bridge.onInputEvent = { ev in
         let ext = ev["extended"] as? Bool ?? false
         let down = ev["down"] as? Bool ?? false
         injector.key(scancode: sc, extended: ext, down: down)
+        if down {
+            caretTracker.poke()
+        }
     case "text":
         if let text = ev["text"] as? String {
             injector.typeUnicode(text)
+            caretTracker.poke()
         }
     case "release_all":
         injector.releaseAll()

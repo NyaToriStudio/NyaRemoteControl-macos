@@ -103,6 +103,17 @@ final class DaemonBridge {
         sendPacket(tag: 5, payload: payload)
     }
 
+    func sendCaretState(visible: Bool, x: UInt32, y: UInt32, width: UInt32, height: UInt32, slot: UInt32) {
+        var payload = Data(capacity: 21)
+        payload.append(visible ? 1 : 0)
+        payload.appendLE(x)
+        payload.appendLE(y)
+        payload.appendLE(width)
+        payload.appendLE(height)
+        payload.appendLE(slot)
+        sendPacket(tag: 25, payload: payload)
+    }
+
     func sendClipboardText(_ text: String) {
         if let d = text.data(using: .utf8) {
             sendPacket(tag: 6, payload: d)

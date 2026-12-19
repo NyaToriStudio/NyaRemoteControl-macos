@@ -123,6 +123,15 @@ fn client_connects_to_host_daemon_and_receives_agent_video() {
             cstate.extend_from_slice(&0u32.to_le_bytes());
             write_agent_pkt(&mut stream, agent_tag::CURSOR_STATE, &cstate).await;
 
+            let mut caret = Vec::new();
+            caret.push(1); // visible
+            caret.extend_from_slice(&12345u32.to_le_bytes()); // x
+            caret.extend_from_slice(&23456u32.to_le_bytes()); // y
+            caret.extend_from_slice(&120u32.to_le_bytes());   // width
+            caret.extend_from_slice(&1400u32.to_le_bytes());  // height
+            caret.extend_from_slice(&0u32.to_le_bytes());     // slot
+            write_agent_pkt(&mut stream, agent_tag::CARET_STATE, &caret).await;
+
             write_agent_pkt(&mut stream, agent_tag::CLIPBOARD_TEXT, "来自被控Mac的剪贴板".as_bytes()).await;
 
             tokio::time::sleep(Duration::from_millis(900)).await;
@@ -154,6 +163,7 @@ fn client_connects_to_host_daemon_and_receives_agent_video() {
 
     let mut got_connected = false;
     let mut got_cursor_shape = false;
+    let mut got_caret_state = false;
     let mut got_clipboard_text = false;
     let mut got_print_pdf = false;
 
@@ -163,17 +173,26 @@ fn client_connects_to_host_daemon_and_receives_agent_video() {
             match ev["type"].as_str().unwrap_or("") {
                 "connected" => got_connected = true,
                 "cursor_shape" if ev["id"] == 42 => got_cursor_shape = true,
+                "caret_state"
+                    if ev["visible"] == true
+                        && ev["x"] == 12345
+                        && ev["y"] == 23456
+                        && ev["height"] == 1400 =>
+                {
+                    got_caret_state = true;
+                }
                 "clipboard_text" if ev["text"] == "来自被控Mac的剪贴板" => got_clipboard_text = true,
                 "print_pdf" => got_print_pdf = true,
                 _ => {}
             }
-            if got_connected && got_cursor_shape && got_clipboard_text && got_print_pdf {
+            if got_connected && got_cursor_shape && got_caret_state && got_clipboard_text && got_print_pdf {
                 break;
             }
         }
     }
     assert!(got_connected, "client did not pair & connect");
     assert!(got_cursor_shape, "client did not receive cursor_shape from HostAgent");
+    assert!(got_caret_state, "client did not receive caret_state from HostAgent");
     assert!(got_clipboard_text, "client did not receive clipboard_text from HostAgent");
     assert!(got_print_pdf, "client did not receive spooled CUPS PDF print job");
 
