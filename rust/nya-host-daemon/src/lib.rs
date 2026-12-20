@@ -2446,6 +2446,7 @@ async fn daemon_apply_update(state: &Arc<Mutex<DaemonState>>) -> Result<String> 
                 relaunch_gui: false,
                 relaunch_uid: None,
                 status_file: None,
+                lock_file: None,
             })
         });
 
@@ -2546,6 +2547,7 @@ async fn daemon_apply_verified_dmg(state: &Arc<Mutex<DaemonState>>, req: &Value)
             relaunch_gui: true,
             relaunch_uid,
             status_file,
+            lock_file: None,
         })?;
         Ok(rel.version)
     })

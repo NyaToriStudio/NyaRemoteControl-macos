@@ -40,6 +40,10 @@ public final class NyaAppClient {
         return String(cString: raw)
     }
 
+    public static func isUpdateInProgress() -> Bool {
+        return nya_is_update_in_progress()
+    }
+
     public static func parseInvite(_ text: String) -> String? {
         return text.withCString { ptr in
             guard let raw = nya_parse_invite(ptr) else { return nil }

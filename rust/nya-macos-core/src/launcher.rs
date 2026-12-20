@@ -689,6 +689,7 @@ impl AppController {
                             relaunch_gui: true,
                             relaunch_uid: Some(my_uid),
                             status_file: Some(status_file.clone()),
+                            lock_file: None,
                         })?;
                     }
                 } else if parent_writable {
@@ -703,6 +704,7 @@ impl AppController {
                         relaunch_gui: true,
                         relaunch_uid: Some(my_uid),
                         status_file: Some(status_file.clone()),
+                        lock_file: None,
                     })?;
                 } else {
                     gh::launch_elevated_updater_via_osascript(&LaunchOptions {
@@ -716,6 +718,7 @@ impl AppController {
                         relaunch_gui: true,
                         relaunch_uid: Some(my_uid),
                         status_file: Some(status_file.clone()),
+                        lock_file: None,
                     })?;
                 }
                 Ok(status_file)

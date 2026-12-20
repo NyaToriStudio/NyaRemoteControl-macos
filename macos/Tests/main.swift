@@ -57,6 +57,7 @@ expect(resp.contains("\"platform\":\"macos\""), "FFI state reports platform=maco
 expect(resp.contains("\"update\":{"), "FFI state includes structured update object")
 expect(resp.contains("\"ok\":true"), "FFI state ok=true")
 expect(app.pollEvent(timeoutMs: 10) == nil, "FFI pollEvent times out cleanly when idle")
+expect(!NyaAppClient.isUpdateInProgress(), "No update lock should be active during unit tests")
 print("PASS testRustAppFfiRoundTrip")
 
 // 5. Real VideoToolbox H.264 & HEVC encode -> Annex-B -> VideoToolboxDecoder decode test

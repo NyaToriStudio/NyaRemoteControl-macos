@@ -39,6 +39,9 @@ void nya_string_free(char *ptr);
 // App / Launcher (bridges common/web JSON IPC)
 // ---------------------------------------------------------------------------
 
+/// Returns true when an unattended `nya-updater` job is actively replacing the app bundle.
+bool nya_is_update_in_progress(void);
+
 /// Create the application state manager backed by `data_dir`.
 NyaAppHandle *nya_app_create(const char *data_dir, const char *decode_summary);
 

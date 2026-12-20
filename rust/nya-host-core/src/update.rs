@@ -155,6 +155,147 @@ pub fn user_update_dir() -> PathBuf {
     std::env::temp_dir().join(format!("nya-update-{uid}"))
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    unsafe {
+        let pw = libc::getpwuid(libc::geteuid());
+        if !pw.is_null() && !(*pw).pw_dir.is_null() {
+            if let Ok(s) = std::ffi::CStr::from_ptr((*pw).pw_dir).to_str() {
+                if !s.is_empty() {
+                    return Some(PathBuf::from(s));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// System-wide update lock path (`0644` inside `/Library/Logs/NyaRemoteControl`) held by a root
+/// `nya-updater` job while replacing `NyaRemoteControl.app` so manual Dock clicks yield.
+pub fn system_update_lock_path() -> PathBuf {
+    Path::new(SYSTEM_LOG_DIR).join("updating.lock")
+}
+
+/// Per-user update lock path (`~/Library/Logs/NyaRemoteControl/updating.lock`) held by a non-root
+/// `nya-updater` job while replacing a user-writable `NyaRemoteControl.app`.
+pub fn user_update_lock_path() -> PathBuf {
+    if let Some(home) = user_home_dir() {
+        home.join("Library/Logs/NyaRemoteControl/updating.lock")
+    } else {
+        user_update_dir().join("updating.lock")
+    }
+}
+
+fn default_update_lock_path(work_dir: &Path) -> PathBuf {
+    if cfg!(test) || std::env::var_os("NYA_UPDATE_LOG_IN_WORKDIR").is_some() {
+        return work_dir.join("updating.lock");
+    }
+    if is_root() {
+        system_update_lock_path()
+    } else {
+        user_update_lock_path()
+    }
+}
+
+const LOCK_MAX_AGE: Duration = Duration::from_secs(300);
+const PENDING_LOCK_MAX_AGE: Duration = Duration::from_secs(15);
+
+fn write_update_lock(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+        if is_root() && parent == Path::new(SYSTEM_LOG_DIR) {
+            set_root_wheel_ownership(parent);
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let tmp = path.with_file_name(format!("updating.lock.tmp-{}", std::process::id()));
+    if fs::write(&tmp, content).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+        set_root_wheel_ownership(&tmp);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn clear_update_lock_if_matches(path: &Path, expected: &str) {
+    if let Ok(text) = fs::read_to_string(path) {
+        let trimmed = text.trim();
+        if trimmed == expected || trimmed == "pending" {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct UpdateLockGuard {
+    path: PathBuf,
+    pid_str: String,
+}
+
+impl UpdateLockGuard {
+    fn acquire(path: PathBuf) -> Self {
+        let pid_str = std::process::id().to_string();
+        write_update_lock(&path, &pid_str);
+        Self { path, pid_str }
+    }
+}
+
+impl Drop for UpdateLockGuard {
+    fn drop(&mut self) {
+        clear_update_lock_if_matches(&self.path, &self.pid_str);
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM means the process exists and is owned by another user (e.g. root updater vs user GUI).
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Reports whether `path` currently holds a live (non-stale) update lock.
+pub fn lock_is_active(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .unwrap_or_default();
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if trimmed == "pending" {
+        return age <= PENDING_LOCK_MAX_AGE;
+    }
+    if age > LOCK_MAX_AGE {
+        return false;
+    }
+    let Ok(pid) = trimmed.parse::<u32>() else {
+        return false;
+    };
+    pid_is_alive(pid)
+}
+
+/// Reports whether an unattended `nya-updater` job is currently replacing `NyaRemoteControl.app`.
+///
+/// Called at GUI startup before acquiring the single-instance lock: if the user accidentally
+/// clicks the Dock icon mid-update, exiting immediately avoids competing with the updater,
+/// which will relaunch the new version moments later.
+pub fn is_update_in_progress() -> bool {
+    lock_is_active(&system_update_lock_path()) || lock_is_active(&user_update_lock_path())
+}
+
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -670,6 +811,7 @@ pub struct LaunchOptions {
     pub relaunch_gui: bool,
     pub relaunch_uid: Option<u32>,
     pub status_file: Option<PathBuf>,
+    pub lock_file: Option<PathBuf>,
 }
 
 fn clean_stale_updater_binaries(work_dir: &Path) {
@@ -734,6 +876,10 @@ fn build_subcommand_args(subcmd: &str, opts: &LaunchOptions) -> Vec<String> {
     if let Some(sf) = &opts.status_file {
         args.push("--status-file".into());
         args.push(sf.to_string_lossy().into_owned());
+    }
+    if let Some(lf) = &opts.lock_file {
+        args.push("--lock-file".into());
+        args.push(lf.to_string_lossy().into_owned());
     }
     args
 }
@@ -842,13 +988,29 @@ fn bootstrap_launchd_updater(domain: &str, updater: &Path, opts: &LaunchOptions)
         .stderr(Stdio::null())
         .status();
 
+    let lock_path = opts
+        .lock_file
+        .clone()
+        .unwrap_or_else(|| default_update_lock_path(&opts.work_dir));
+    // Mark update as starting before launchctl bootstrap returns so a Dock click during the
+    // brief gap while launchd execs nya-updater already sees an active lock.
+    write_update_lock(&lock_path, "pending");
+
     let out = Command::new("/bin/launchctl")
         .args(["bootstrap", domain])
         .arg(&plist_path)
         .stdin(Stdio::null())
         .output()
-        .context("调用 launchctl bootstrap 启动独立更新任务失败")?;
+        .context("调用 launchctl bootstrap 启动独立更新任务失败");
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            clear_update_lock_if_matches(&lock_path, "pending");
+            return Err(e);
+        }
+    };
     if !out.status.success() {
+        clear_update_lock_if_matches(&lock_path, "pending");
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         bail!(
             "launchctl bootstrap {domain} 失败：{}",
@@ -904,7 +1066,7 @@ pub fn launch_detached_updater(opts: &LaunchOptions) -> Result<()> {
     }
 
     let args = build_subcommand_args("apply-update", opts);
-    Command::new(&updater)
+    let child = Command::new(&updater)
         .args(&args)
         .current_dir(&opts.work_dir)
         .stdin(Stdio::null())
@@ -913,6 +1075,11 @@ pub fn launch_detached_updater(opts: &LaunchOptions) -> Result<()> {
         .process_group(0)
         .spawn()
         .with_context(|| format!("启动独立更新程序 {}", updater.display()))?;
+    let lock_path = opts
+        .lock_file
+        .clone()
+        .unwrap_or_else(|| default_update_lock_path(&opts.work_dir));
+    write_update_lock(&lock_path, &child.id().to_string());
     Ok(())
 }
 
@@ -1019,6 +1186,7 @@ pub fn stage_elevated_update(opts: ApplyOptions) -> Result<()> {
         relaunch_gui: opts.relaunch_gui,
         relaunch_uid: opts.relaunch_uid,
         status_file: opts.status_file.clone(),
+        lock_file: opts.lock_file.clone(),
     };
     write_status_file(
         opts.status_file.as_deref(),
@@ -1046,6 +1214,7 @@ pub struct ApplyOptions {
     pub relaunch_gui: bool,
     pub relaunch_uid: Option<u32>,
     pub status_file: Option<PathBuf>,
+    pub lock_file: Option<PathBuf>,
 }
 
 /// Atomically write human-readable update progress JSON (`0644`) for the macOS floating HUD.
@@ -1256,6 +1425,11 @@ fn atomic_swap_staged_bundle(staged_app: &Path, dst_app: &Path) -> Result<()> {
     let had_dst = dst_app.exists();
     if had_dst {
         fs::rename(dst_app, &prev).with_context(|| format!("移开旧版本 {} 失败", dst_app.display()))?;
+        // If the user manually reopened the old app (e.g. via Dock) while we were backing up or
+        // copying, stop it now that dst_app has been moved aside so it cannot hold the
+        // single-instance lock or linger alongside the relaunched new version.
+        let _ = terminate_processes_under(dst_app);
+        let _ = terminate_processes_under(&prev);
     }
     if let Err(e) = fs::rename(staged_app, dst_app) {
         if had_dst {
@@ -1533,6 +1707,11 @@ fn relaunch_app_bundle(app_bundle: &Path, preferred_uid: Option<u32>, log: &mut 
 /// Entry point of `nya-updater apply-update …`.
 pub fn apply_update(opts: ApplyOptions) -> Result<()> {
     let _ = fs::create_dir_all(&opts.work_dir);
+    let lock_path = opts
+        .lock_file
+        .clone()
+        .unwrap_or_else(|| default_update_lock_path(&opts.work_dir));
+    let lock_guard = UpdateLockGuard::acquire(lock_path);
     let mut log = UpdateLogger::open(&opts.work_dir);
     log.line(format!(
         "apply-update {} -> {}: installer={}, target={}, service={}, wait_pid={:?}, relaunch_gui={}",
@@ -1736,6 +1915,10 @@ pub fn apply_update(opts: ApplyOptions) -> Result<()> {
             let _ = fs::write(Outcome::system_path(), text);
         }
     }
+
+    // Release the update lock BEFORE relaunching the new (or restored) GUI so it does not
+    // exit immediately on startup thinking an update is still in progress.
+    drop(lock_guard);
 
     if opts.relaunch_gui {
         write_status_file(
@@ -1967,6 +2150,7 @@ mod tests {
             relaunch_gui: false,
             relaunch_uid: None,
             status_file: None,
+            lock_file: None,
         });
         assert!(err.is_err());
         assert_eq!(
@@ -1986,6 +2170,7 @@ mod tests {
             relaunch_gui: false,
             relaunch_uid: None,
             status_file: None,
+            lock_file: None,
         })
         .unwrap();
         assert_eq!(
@@ -2042,6 +2227,7 @@ mod tests {
             relaunch_gui: false,
             relaunch_uid: None,
             status_file: None,
+            lock_file: None,
         })
         .unwrap();
 
@@ -2064,6 +2250,116 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_active_pending_and_stale_update_locks() {
+        let tmp = std::env::temp_dir().join(format!("nya-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let lock = tmp.join("updating.lock");
+
+        assert!(!lock_is_active(&lock));
+
+        // Fresh "pending" marker (launchd bootstrap gap) -> active.
+        write_update_lock(&lock, "pending");
+        assert!(lock_is_active(&lock));
+
+        // Live PID via RAII guard -> active while held, cleaned up on drop.
+        {
+            let _guard = UpdateLockGuard::acquire(lock.clone());
+            assert!(lock_is_active(&lock));
+        }
+        assert!(!lock.exists());
+        assert!(!lock_is_active(&lock));
+
+        // Invalid or dead PID -> not active.
+        write_update_lock(&lock, "not-a-pid");
+        assert!(!lock_is_active(&lock));
+        write_update_lock(&lock, "99999999");
+        assert!(!lock_is_active(&lock));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn apply_update_holds_lock_during_install_and_clears_before_exit() {
+        let tmp = std::env::temp_dir().join(format!("nya-lock-apply-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let install_root = tmp.join("Applications");
+        let work_dir = tmp.join("work");
+        let src_dir = tmp.join("src_dir");
+        fs::create_dir_all(&install_root).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let lock_file = work_dir.join("updating.lock");
+        let saw_lock = tmp.join("saw_lock.txt");
+
+        let make_app = |dir: &Path, ver: &str, check_lock: bool| -> PathBuf {
+            let app = dir.join("NyaRemoteControl.app");
+            fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            fs::create_dir_all(app.join("Contents/Helpers")).unwrap();
+            fs::write(app.join("Contents/Info.plist"), format!("version={ver}")).unwrap();
+            fs::write(
+                app.join("Contents/MacOS/NyaRemoteControl"),
+                format!("#!/bin/sh\necho app {ver}\n"),
+            )
+            .unwrap();
+            let cli = app.join("Contents/Helpers/nya-server");
+            let script = if check_lock {
+                format!(
+                    "#!/bin/sh\n\
+                     if [ -f '{lock}' ]; then\n\
+                       PID=$(cat '{lock}')\n\
+                       if kill -0 \"$PID\" 2>/dev/null; then echo \"active:$PID\" > '{marker}'; fi\n\
+                     fi\n\
+                     echo \"nya-server {ver}\"\n",
+                    lock = lock_file.display(),
+                    marker = saw_lock.display(),
+                    ver = ver
+                )
+            } else {
+                format!("#!/bin/sh\necho \"nya-server {ver}\"\n")
+            };
+            fs::write(&cli, script).unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+            app
+        };
+
+        let target_app = make_app(&install_root, "0.3.19", false);
+        let _new_app = make_app(&src_dir, "0.3.20", true);
+
+        apply_update(ApplyOptions {
+            installer: src_dir.clone(),
+            app_bundle: target_app.clone(),
+            work_dir: work_dir.clone(),
+            from: "0.3.19".into(),
+            to: "0.3.20".into(),
+            service: false,
+            wait_pid: None,
+            relaunch_gui: false,
+            relaunch_uid: None,
+            status_file: None,
+            lock_file: Some(lock_file.clone()),
+        })
+        .unwrap();
+
+        let observed = fs::read_to_string(&saw_lock).expect("lock should have been active during apply_update");
+        assert!(
+            observed.starts_with(&format!("active:{}", std::process::id())),
+            "unexpected observed lock state: {observed}"
+        );
+        assert!(
+            !lock_file.exists(),
+            "update lock must be removed before relaunch / exit"
+        );
+        assert_eq!(
+            fs::read_to_string(target_app.join("Contents/Info.plist")).unwrap(),
+            "version=0.3.20"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

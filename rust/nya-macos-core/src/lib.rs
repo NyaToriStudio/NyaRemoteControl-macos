@@ -54,6 +54,11 @@ pub extern "C" fn nya_string_free(ptr: *mut c_char) {
 }
 
 #[no_mangle]
+pub extern "C" fn nya_is_update_in_progress() -> bool {
+    nya_host_core::update::is_update_in_progress()
+}
+
+#[no_mangle]
 pub extern "C" fn nya_app_create(
     data_dir: *const c_char,
     decode_summary: *const c_char,

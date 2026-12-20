@@ -27,6 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
 
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleExternalReopen),
+            name: reopenNotificationName,
+            object: nil
+        )
+
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dirUrl = appSupport.appendingPathComponent("NyaRemoteControl", isDirectory: true)
         try? FileManager.default.createDirectory(at: dirUrl, withIntermediateDirectories: true)
@@ -206,8 +213,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self, name: reopenNotificationName, object: nil)
         appStopping = true
         stopAllSessions()
+    }
+
+    @objc private func handleExternalReopen() {
+        DispatchQueue.main.async { [weak self] in
+            self?.showLauncherWindow()
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
