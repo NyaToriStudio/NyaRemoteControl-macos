@@ -170,6 +170,10 @@ final class InputInjector {
 
     func typeUnicode(_ text: String) {
         guard !text.isEmpty else { return }
+        if text == " " {
+            tapVirtualKey(0x31) // Space (preserves space-based shortcuts for legacy/IME-only senders)
+            return
+        }
         var chunk: [UniChar] = []
         let flushChunk = {
             guard !chunk.isEmpty else { return }

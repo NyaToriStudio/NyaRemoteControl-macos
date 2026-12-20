@@ -2052,6 +2052,7 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
     private var lastImeKeyCode: UInt16?
     private var imeHandledCurrentKey = false
     private var inInterpretKeyEvents = false
+    private var imeCurrentKeyWasComposing = false
     private var imeSuppressedKeyCodes: Set<UInt16> = []
     private var lastClickPointInView: NSPoint?
     private var lastMousePointInView: NSPoint?
@@ -2079,14 +2080,17 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
             return
         }
         if localImeEnabled {
+            let wasComposing = hasMarkedText()
             let hasShortcutMod = !event.modifierFlags.intersection([.command, .control]).isEmpty
+                || (!wasComposing && event.modifierFlags.contains(.option))
             if !hasShortcutMod {
-                let wasComposing = hasMarkedText()
                 lastImeKeyCode = event.keyCode
                 imeHandledCurrentKey = false
+                imeCurrentKeyWasComposing = wasComposing
                 inInterpretKeyEvents = true
                 interpretKeyEvents([event])
                 inInterpretKeyEvents = false
+                imeCurrentKeyWasComposing = false
                 // Swallow the physical key if the IME handled it (insertText / setMarkedText /
                 // unmarkText), if composition is still active, or if composition was active
                 // before this key (e.g. Backspace deleting the last preedit character or Esc
@@ -2126,6 +2130,12 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
         }
         let hadMarked = hasMarkedText()
         unmarkText()
+        // Uncomposed plain Space (" ") must travel as a physical Space scancode rather than
+        // Unicode text injection so space-based shortcuts (video play/pause, hold-for-2x,
+        // canvas hand/pan tool, page down, Quick Look) keep working alongside normal text.
+        if inInterpretKeyEvents && !imeCurrentKeyWasComposing && !hadMarked && lastImeKeyCode == 0x31 && text == " " {
+            return
+        }
         if !text.isEmpty {
             imeHandledCurrentKey = true
             onTextInput?(text)
