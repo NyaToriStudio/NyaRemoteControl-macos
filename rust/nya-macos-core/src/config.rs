@@ -108,6 +108,8 @@ pub struct HostEntry {
 pub struct ClientConfig {
     pub client_name: String,
     pub check_updates: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_channel: Option<String>,
     pub close_to_tray: bool,
     pub autostart: bool,
     pub tabbed_sessions: bool,
@@ -122,6 +124,7 @@ impl Default for ClientConfig {
         Self {
             client_name: String::new(),
             check_updates: true,
+            update_channel: None,
             close_to_tray: true,
             autostart: false,
             tabbed_sessions: false,
@@ -163,6 +166,13 @@ impl ClientConfig {
             return self.client_name.trim().to_owned();
         }
         computer_name()
+    }
+
+    pub fn effective_update_channel(&self) -> nya_host_core::update::UpdateChannel {
+        nya_host_core::update::UpdateChannel::resolve(
+            self.update_channel.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+        )
     }
 
     pub fn find_host_index(&self, address_or_fp: &str) -> Option<usize> {

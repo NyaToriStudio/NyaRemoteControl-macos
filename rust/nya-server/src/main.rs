@@ -12,7 +12,7 @@ use nya_host_core::install::{
     control_service, install_service, is_root, resolve_helpers_dir, send_control_cmd,
     service_state, uninstall_service, SvcState,
 };
-use nya_host_core::update::{self as gh, ApplyOptions, LaunchOptions, UpdateInfo};
+use nya_host_core::update::{self as gh, ApplyOptions, LaunchOptions, UpdateChannel, UpdateInfo};
 use nya_host_core::{computer_name, default_data_dir, HostConfig, PairedStore};
 use nya_transport::identity::Identity;
 use nya_transport::pairing::PairingKey;
@@ -82,6 +82,9 @@ enum Cmd {
     Update {
         #[arg(long)]
         install: bool,
+        /// 更新通道：stable（稳定版）或 beta（Beta 版，含预发布）；默认跟随配置或当前版本
+        #[arg(long, value_name = "stable|beta")]
+        channel: Option<String>,
     },
     /// 独立后台更新进程入口（由主程序或后台服务拷贝后启动）
     #[command(name = "apply-update", hide = true)]
@@ -202,7 +205,7 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("{msg}");
             Ok(())
         }
-        Cmd::Update { install } => cmd_update(install),
+        Cmd::Update { install, channel } => cmd_update(install, channel.as_deref()),
         Cmd::ApplyUpdate {
             installer,
             app_bundle,
@@ -659,9 +662,21 @@ fn install_cups_printer(explicit_src: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_update(install: bool) -> Result<()> {
+fn cmd_update(install: bool, channel_arg: Option<&str>) -> Result<()> {
+    let channel_override = match channel_arg {
+        Some(raw) => Some(
+            UpdateChannel::parse(raw)
+                .ok_or_else(|| anyhow::anyhow!("未知更新通道 {raw:?}（可选：stable / beta）"))?,
+        ),
+        None => None,
+    };
+
     // 1. Prefer delegating through the running LaunchDaemon when reachable.
-    if let Ok(val) = send_control_cmd("update_check", json!({})) {
+    let check_payload = match channel_override {
+        Some(ch) => json!({ "channel": ch.as_str() }),
+        None => json!({}),
+    };
+    if let Ok(val) = send_control_cmd("update_check", check_payload) {
         if let Ok(info) = serde_json::from_value::<UpdateInfo>(val) {
             println!(
                 "当前版本 {}，最新版本 {}",
@@ -696,7 +711,12 @@ fn cmd_update(install: bool) -> Result<()> {
 
     // 2. Standalone check & update (when background service is not running).
     let current = env!("CARGO_PKG_VERSION");
-    let rel = gh::latest(&gh::effective_repo())?;
+    let channel = channel_override.unwrap_or_else(|| {
+        HostConfig::load(&default_data_dir())
+            .map(|c| c.effective_update_channel())
+            .unwrap_or_else(|_| UpdateChannel::default_for_version(current))
+    });
+    let rel = gh::latest_for_channel(&gh::effective_repo(), channel)?;
     let newer = gh::is_newer(&rel.version, current);
     println!("当前版本 {current}，最新版本 {}", rel.version);
     if !newer {

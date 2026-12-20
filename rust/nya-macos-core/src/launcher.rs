@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use nya_host_core::install::send_control_cmd;
-use nya_host_core::update::{self as gh, LaunchOptions, Release, UpdateInfo};
+use nya_host_core::update::{self as gh, LaunchOptions, Release, UpdateChannel, UpdateInfo};
 use nya_transport::connect::{
     format_fp_address, is_fp_address, query_relays_and_discovery, DiscoveredHost, DiscoveryReport,
 };
@@ -22,6 +22,7 @@ use crate::config::{computer_name, ClientConfig, Defaults};
 struct ClientUpdates {
     info: UpdateInfo,
     release: Option<Release>,
+    channel: UpdateChannel,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -178,6 +179,7 @@ impl AppInner {
             "client_name": cfg.client_name,
             "computer_name": computer_name(),
             "check_updates": cfg.check_updates,
+            "update_channel": cfg.effective_update_channel().as_str(),
             "close_to_tray": cfg.close_to_tray,
             "autostart": cfg.autostart,
             "tabbed_sessions": cfg.tabbed_sessions,
@@ -441,6 +443,38 @@ impl AppController {
                     .map_err(|e| format!("保存失败：{e:#}"))?;
                 Ok(self.inner.state_from_cfg(&cfg))
             }
+            "set_update_channel" => {
+                let raw = args
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .ok_or("缺少 channel")?;
+                let ch = UpdateChannel::parse(raw)
+                    .ok_or_else(|| format!("未知更新通道：{raw}"))?;
+                {
+                    let u = self.inner.updates.lock().unwrap();
+                    if u.info.busy() {
+                        return Err("正在检查或下载更新，请稍后再切换更新通道".into());
+                    }
+                }
+                let changed = {
+                    let mut cfg = self.inner.cfg.lock().unwrap();
+                    let changed = cfg.effective_update_channel() != ch;
+                    cfg.update_channel = Some(ch.as_str().to_owned());
+                    cfg.save(&self.inner.data_dir)
+                        .map_err(|e| format!("保存失败：{e:#}"))?;
+                    changed
+                };
+                if changed {
+                    {
+                        let mut u = self.inner.updates.lock().unwrap();
+                        u.info = UpdateInfo::default();
+                        u.release = None;
+                        u.channel = ch;
+                    }
+                    self.start_update_check(false);
+                }
+                Ok(self.state_json())
+            }
             "set_close_to_tray" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
                 let mut cfg = self.inner.cfg.lock().unwrap();
@@ -538,11 +572,13 @@ impl AppController {
     }
 
     fn start_update_check(&self, silent: bool) {
+        let channel = self.inner.cfg.lock().unwrap().effective_update_channel();
         {
             let mut u = self.inner.updates.lock().unwrap();
             if u.info.busy() {
                 return;
             }
+            u.channel = channel;
             if !silent {
                 u.info.state = "checking".into();
                 u.info.message.clear();
@@ -554,10 +590,11 @@ impl AppController {
 
         let inner = self.inner.clone();
         std::thread::spawn(move || {
-            let res = gh::latest(&gh::effective_repo());
+            let res = gh::latest_for_channel(&gh::effective_repo(), channel);
             {
                 let mut u = inner.updates.lock().unwrap();
                 u.info.current = env!("CARGO_PKG_VERSION").into();
+                u.channel = channel;
                 match res {
                     Ok(rel) => {
                         let newer = gh::is_newer(&rel.version, env!("CARGO_PKG_VERSION"));
@@ -571,7 +608,7 @@ impl AppController {
                         u.release = newer.then_some(rel);
                     }
                     Err(e) => {
-                        tracing::warn!("update check failed: {e:#}");
+                        tracing::warn!("update check ({}) failed: {e:#}", channel.as_str());
                         if silent {
                             u.info.state = "idle".into();
                         } else {
@@ -586,12 +623,13 @@ impl AppController {
     }
 
     fn start_update_apply(&self) -> Result<(), String> {
-        let rel = {
+        let (rel, release_channel) = {
             let u = self.inner.updates.lock().unwrap();
             if u.info.busy() {
                 return Err("正在检查或下载更新，请稍候".into());
             }
-            u.release.clone().ok_or_else(|| "没有可安装的新版本".to_owned())?
+            let rel = u.release.clone().ok_or_else(|| "没有可安装的新版本".to_owned())?;
+            (rel, u.channel)
         };
 
         let Some(app_bundle) = gh::current_app_bundle() else {
@@ -675,6 +713,7 @@ impl AppController {
                             "wait_pid": my_pid,
                             "relaunch_uid": my_uid,
                             "status_file": status_file.to_string_lossy(),
+                            "channel": release_channel.as_str(),
                         }),
                     );
                     if daemon_try.is_err() {
@@ -879,9 +918,33 @@ mod tests {
         let dmg_clone = dmg_payload.clone();
         let dmg_path_route = format!("/dl/{dmg_name}");
         let sha_path_route = format!("/dl/{sha_name}");
+        let beta_dmg_name = format!("NyaRemoteControl_10.0.0-beta.1_macos-{arch_suffix}.dmg");
+        let beta_sha_name = format!("{beta_dmg_name}.sha256");
+        let releases_list_json = json!([
+            {
+                "tag_name": "v10.0.0-beta.1",
+                "body": "- Beta release test",
+                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v10.0.0-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": beta_dmg_name,
+                        "browser_download_url": format!("{base}/dl/{dmg_name}"),
+                        "size": dmg_payload.len(),
+                    },
+                    {
+                        "name": beta_sha_name,
+                        "browser_download_url": format!("{base}/dl/{sha_name}"),
+                        "size": expected_sha.len() + 2 + dmg_name.len(),
+                    }
+                ]
+            }
+        ])
+        .to_string();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let Ok((mut stream, _)) = listener.accept() else { break };
                 let mut req_buf = [0u8; 2048];
                 let n = stream.read(&mut req_buf).unwrap_or(0);
@@ -890,6 +953,8 @@ mod tests {
                 let path = first_line.split_whitespace().nth(1).unwrap_or("/");
                 let (ctype, body): (&str, Vec<u8>) = if path.ends_with("/releases/latest") {
                     ("application/json", release_json.as_bytes().to_vec())
+                } else if path.contains("/releases?per_page=") {
+                    ("application/json", releases_list_json.as_bytes().to_vec())
                 } else if path == sha_path_route {
                     ("text/plain", sha_body.as_bytes().to_vec())
                 } else if path == dmg_path_route {
@@ -914,6 +979,7 @@ mod tests {
         let ctrl = AppController::new(tmp.join("client_data"), "VideoToolbox".into());
         let initial = ctrl.call("update_check", json!({})).unwrap();
         assert_eq!(initial["update"]["state"], "checking");
+        assert_eq!(initial["update_channel"], "stable");
 
         // Wait for async "available" state push
         let mut final_state = None;
@@ -928,6 +994,26 @@ mod tests {
         let st = final_state.expect("expected update available event");
         assert_eq!(st["update"]["latest"], "9.9.9");
         assert_eq!(st["update"]["notes"], "- Silent DMG update test");
+
+        // Switch to beta channel: persists and immediately re-checks against /releases?per_page=30.
+        let switched = ctrl
+            .call("set_update_channel", json!({ "channel": "beta" }))
+            .unwrap();
+        assert_eq!(switched["update_channel"], "beta");
+        assert_eq!(switched["update"]["state"], "checking");
+
+        let mut beta_state = None;
+        for _ in 0..20 {
+            if let Some(ev) = ctrl.poll_event(Duration::from_millis(250)) {
+                if ev["kind"] == "state" && ev["data"]["update"]["state"] == "available" {
+                    beta_state = Some(ev["data"].clone());
+                    break;
+                }
+            }
+        }
+        let bst = beta_state.expect("expected beta update available event");
+        assert_eq!(bst["update"]["latest"], "10.0.0-beta.1");
+        assert_eq!(bst["update_channel"], "beta");
 
         // Verify streaming DMG download & SHA-256 verification against mock server
         let rel = gh::latest(&gh::effective_repo()).unwrap();

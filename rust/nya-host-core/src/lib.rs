@@ -52,6 +52,7 @@ pub mod agent_tag {
 
 pub const ENCODERS: &[&str] = &["auto", "videotoolbox", "software"];
 pub const RELAY_TRANSPORTS: &[&str] = &["auto", "udp", "tcp"];
+pub const UPDATE_CHANNELS: &[&str] = &["stable", "beta"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -66,6 +67,7 @@ pub struct HostConfig {
     pub audio: bool,
     pub log_level: String,
     pub check_updates: bool,
+    pub update_channel: String,
     pub public_address: String,
     pub swap_cmd_ctrl: bool,
     pub sync_client_relays: bool,
@@ -87,6 +89,7 @@ impl Default for HostConfig {
             audio: true,
             log_level: "info".into(),
             check_updates: true,
+            update_channel: String::new(),
             public_address: String::new(),
             swap_cmd_ctrl: false,
             sync_client_relays: true,
@@ -165,7 +168,16 @@ impl HostConfig {
         if !rt.is_empty() && !RELAY_TRANSPORTS.contains(&rt.as_str()) {
             bail!("不支持的中继传输方式 {}（可选：{}）", self.relay_transport, RELAY_TRANSPORTS.join(", "));
         }
+        let uc = self.update_channel.trim().to_ascii_lowercase();
+        if !uc.is_empty() && !UPDATE_CHANNELS.contains(&uc.as_str()) {
+            bail!("不支持的更新通道 {}（可选：{}，留空按当前版本自动选择）", self.update_channel, UPDATE_CHANNELS.join(", "));
+        }
         Ok(())
+    }
+
+    pub fn effective_update_channel(&self) -> update::UpdateChannel {
+        let configured = self.update_channel.trim();
+        update::UpdateChannel::resolve((!configured.is_empty()).then_some(configured), env!("CARGO_PKG_VERSION"))
     }
 
     pub fn load(data_dir: &Path) -> Result<Self> {

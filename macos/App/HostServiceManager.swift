@@ -100,6 +100,7 @@ final class HostServiceManager {
             "audio": true,
             "log_level": "info",
             "check_updates": true,
+            "update_channel": "",
             "public_address": "",
             "swap_cmd_ctrl": false,
         ]

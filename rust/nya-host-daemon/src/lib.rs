@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use nya_host_core::install::{console_user_uid, is_root};
 use nya_host_core::invite::build_invite_json;
-use nya_host_core::update::{self as gh, Outcome as UpdateOutcome, Release as UpdateRelease, UpdateInfo};
+use nya_host_core::update::{
+    self as gh, Outcome as UpdateOutcome, Release as UpdateRelease, UpdateChannel, UpdateInfo,
+};
 use nya_host_core::{agent_tag, HostConfig, PairedClient, PairedStore, RecentEvent};
 use nya_proto::frame::{datagram_type, stream_type, VideoFrameHeader};
 use nya_proto::framing::{expect_msg, read_msg, read_varint, write_msg, write_varint};
@@ -2109,7 +2111,19 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
     let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
     match cmd {
         "update_check" => {
-            let info = daemon_check_update(state).await;
+            let channel_override = match req.get("channel").and_then(Value::as_str).map(str::trim) {
+                Some(raw) if !raw.is_empty() => match UpdateChannel::parse(raw) {
+                    Some(c) => Some(c),
+                    None => {
+                        return json!({
+                            "ok": false,
+                            "error": format!("未知更新通道 {raw:?}（可选：stable / beta）")
+                        });
+                    }
+                },
+                _ => None,
+            };
+            let info = daemon_check_update(state, channel_override).await;
             return json!({ "ok": true, "data": info });
         }
         "update_apply" => {
@@ -2227,10 +2241,13 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
                             return json!({ "ok": false, "error": e.to_string() });
                         }
                         let port_changed = new_cfg.port != st.cfg.port || new_cfg.bind != st.cfg.bind;
-                        let enabled_updates = !st.cfg.check_updates && new_cfg.check_updates;
+                        let wake_updates = new_cfg.check_updates
+                            && (!st.cfg.check_updates
+                                || new_cfg.effective_update_channel()
+                                    != st.cfg.effective_update_channel());
                         st.cfg = new_cfg;
                         let _ = st.cfg.save(&st.data_dir);
-                        if enabled_updates {
+                        if wake_updates {
                             st.update_wake.notify_one();
                         }
                         if let Some(agent) = &st.relay_agent {
@@ -2330,7 +2347,7 @@ fn spawn_daemon_update_checker(
         loop {
             let should_check = state.lock().await.cfg.check_updates;
             if should_check {
-                let _ = daemon_check_update(&state).await;
+                let _ = daemon_check_update(&state, None).await;
             }
             tokio::select! {
                 _ = shutdown.changed() => break,
@@ -2341,8 +2358,11 @@ fn spawn_daemon_update_checker(
     });
 }
 
-async fn daemon_check_update(state: &Arc<Mutex<DaemonState>>) -> UpdateInfo {
-    {
+async fn daemon_check_update(
+    state: &Arc<Mutex<DaemonState>>,
+    channel_override: Option<UpdateChannel>,
+) -> UpdateInfo {
+    let channel = {
         let mut st = state.lock().await;
         if st.update_info.busy() {
             return st.update_info.clone();
@@ -2350,9 +2370,10 @@ async fn daemon_check_update(state: &Arc<Mutex<DaemonState>>) -> UpdateInfo {
         st.update_info.state = "checking".into();
         st.update_info.current = env!("CARGO_PKG_VERSION").into();
         st.update_info.message.clear();
-    }
+        channel_override.unwrap_or_else(|| st.cfg.effective_update_channel())
+    };
 
-    let res = tokio::task::spawn_blocking(|| gh::latest(&gh::effective_repo()))
+    let res = tokio::task::spawn_blocking(move || gh::latest_for_channel(&gh::effective_repo(), channel))
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r);
@@ -2487,6 +2508,11 @@ async fn daemon_apply_verified_dmg(state: &Arc<Mutex<DaemonState>>, req: &Value)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let channel = match req.get("channel").and_then(Value::as_str).map(str::trim) {
+        Some(raw) if !raw.is_empty() => UpdateChannel::parse(raw)
+            .ok_or_else(|| anyhow::anyhow!("未知更新通道 {raw:?}（可选：stable / beta）"))?,
+        _ => state.lock().await.cfg.effective_update_channel(),
+    };
 
     let Some(expected_bundle) = gh::installed_service_app_bundle() else {
         anyhow::bail!("未找到已安装的服务应用包");
@@ -2511,7 +2537,7 @@ async fn daemon_apply_verified_dmg(state: &Arc<Mutex<DaemonState>>, req: &Value)
         let _ = std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
 
-        let rel = gh::latest(&gh::effective_repo())?;
+        let rel = gh::latest_for_channel(&gh::effective_repo(), channel)?;
         if !gh::is_newer(&rel.version, env!("CARGO_PKG_VERSION")) {
             anyhow::bail!("当前已是最新版本");
         }

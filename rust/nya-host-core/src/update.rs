@@ -36,6 +36,56 @@ use crate::{SYSTEM_DATA_DIR, SYSTEM_LOG_DIR};
 /// Default GitHub repository publishing macOS `.dmg` releases.
 pub const MACOS_REPO: &str = "stevennight/NyaRemoteControl-macos";
 
+/// Release update channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// Stable releases only (skips drafts and pre-releases).
+    #[default]
+    Stable,
+    /// Beta channel: includes pre-releases and stable releases, picking the highest SemVer.
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stable" => Some(Self::Stable),
+            "beta" => Some(Self::Beta),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    /// Smart default when no channel has been explicitly persisted:
+    /// pre-release builds default to `Beta`; stable builds default to `Stable`.
+    pub fn default_for_version(version: &str) -> Self {
+        if is_prerelease(version) {
+            Self::Beta
+        } else {
+            Self::Stable
+        }
+    }
+
+    /// Resolve an optional persisted channel string with smart fallback based on `current_version`.
+    pub fn resolve(configured: Option<&str>, current_version: &str) -> Self {
+        configured
+            .and_then(Self::parse)
+            .unwrap_or_else(|| Self::default_for_version(current_version))
+    }
+}
+
+/// Returns `true` if `version` has a SemVer pre-release suffix (e.g. `0.3.21-beta.1`).
+pub fn is_prerelease(version: &str) -> bool {
+    parse_version(version).is_some_and(|(_, pre)| pre.is_some())
+}
+
 const MAX_API_BYTES: usize = 4 << 20;
 const MAX_SHA_BYTES: usize = 256 << 10;
 const MAX_DMG_BYTES: u64 = 1024 << 20;
@@ -332,6 +382,11 @@ fn plain_file_name(name: &str) -> bool {
 
 /// Query GitHub Releases for the latest stable macOS release of `repo`.
 pub fn latest(repo: &str) -> Result<Release> {
+    latest_for_channel(repo, UpdateChannel::Stable)
+}
+
+/// Query GitHub Releases for the latest macOS release of `repo` on `channel`.
+pub fn latest_for_channel(repo: &str, channel: UpdateChannel) -> Result<Release> {
     if !valid_repo(repo) {
         bail!("更新仓库配置无效：{repo}");
     }
@@ -340,15 +395,60 @@ pub fn latest(repo: &str) -> Result<Release> {
         .map(|s| s.trim_end_matches('/').to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https://api.github.com".into());
-    let url = format!("{api_base}/repos/{repo}/releases/latest");
-    let body = fetch_bytes(&url, "application/vnd.github+json", MAX_API_BYTES)
-        .context("查询 GitHub 最新版本")?;
-    parse_release_for_arch(&body, repo, std::env::consts::ARCH)
+    match channel {
+        UpdateChannel::Stable => {
+            let url = format!("{api_base}/repos/{repo}/releases/latest");
+            let body = fetch_bytes(&url, "application/vnd.github+json", MAX_API_BYTES)
+                .context("查询 GitHub 最新版本")?;
+            parse_release_for_arch(&body, repo, std::env::consts::ARCH)
+        }
+        UpdateChannel::Beta => {
+            let url = format!("{api_base}/repos/{repo}/releases?per_page=30");
+            let body = fetch_bytes(&url, "application/vnd.github+json", MAX_API_BYTES)
+                .context("查询 GitHub 测试版与最新版本")?;
+            parse_latest_for_beta_and_arch(&body, repo, std::env::consts::ARCH)
+        }
+    }
 }
 
 pub fn parse_release_for_arch(json_bytes: &[u8], repo: &str, arch: &str) -> Result<Release> {
     let r: GhRelease = serde_json::from_slice(json_bytes).context("解析版本信息")?;
-    if r.draft || r.prerelease {
+    build_release_for_arch(r, repo, arch, false)
+}
+
+pub fn parse_latest_for_beta_and_arch(json_bytes: &[u8], repo: &str, arch: &str) -> Result<Release> {
+    let list: Vec<GhRelease> = serde_json::from_slice(json_bytes).context("解析版本列表")?;
+    let mut best: Option<Release> = None;
+    for r in list {
+        if r.draft {
+            continue;
+        }
+        let Ok(candidate) = build_release_for_arch(r, repo, arch, true) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some(cur) => match (parse_version(&candidate.version), parse_version(&cur.version)) {
+                (Some(a), Some(b)) => cmp_version(&a, &b) == std::cmp::Ordering::Greater,
+                _ => false,
+            },
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    }
+    best.ok_or_else(|| anyhow!("没有找到适用于当前 Mac ({arch}) 的 Beta 或正式版 DMG 安装包"))
+}
+
+fn build_release_for_arch(r: GhRelease, repo: &str, arch: &str, allow_prerelease: bool) -> Result<Release> {
+    if r.draft {
+        bail!("最新版本是草稿");
+    }
+    let version = r.tag_name.trim().trim_start_matches('v').to_owned();
+    let Some((_, pre)) = parse_version(&version) else {
+        bail!("发布版本号格式无效：{}", r.tag_name);
+    };
+    if !allow_prerelease && (r.prerelease || pre.is_some()) {
         bail!("最新版本是草稿或预发布版");
     }
     let suffixes: &[&str] = match arch {
@@ -406,11 +506,6 @@ pub fn parse_release_for_arch(json_bytes: &[u8], repo: &str, arch: &str) -> Resu
         }
     }
 
-    let version = r.tag_name.trim().trim_start_matches('v').to_owned();
-    if parse_version(&version).is_none() {
-        bail!("发布版本号格式无效：{}", r.tag_name);
-    }
-
     Ok(Release {
         version,
         notes: r.body.unwrap_or_default(),
@@ -442,6 +537,7 @@ fn parse_version(v: &str) -> Option<ParsedVersion<'_>> {
     let v = v.trim().trim_start_matches('v');
     let v = v.split('+').next()?;
     let (core, pre) = match v.split_once('-') {
+        Some((_, "")) => return None,
         Some((c, p)) => (c, Some(p)),
         None => (v, None),
     };
@@ -2361,5 +2457,97 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn update_channel_defaults_and_beta_selection() {
+        assert_eq!(UpdateChannel::default_for_version("0.3.21"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::default_for_version("0.3.21-beta.1"), UpdateChannel::Beta);
+        assert_eq!(UpdateChannel::resolve(None, "0.3.21"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::resolve(None, "0.3.21-rc.1"), UpdateChannel::Beta);
+        assert_eq!(UpdateChannel::resolve(Some("stable"), "0.3.21-beta.1"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::resolve(Some("BETA"), "0.3.21"), UpdateChannel::Beta);
+        assert_eq!(UpdateChannel::parse("nightly"), None);
+
+        let repo = "stevennight/NyaRemoteControl-macos";
+        let dl = format!("https://github.com/{repo}/releases/download");
+        let list = serde_json::json!([
+            {
+                "tag_name": "v9.0.0-beta.1",
+                "body": "draft",
+                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v9.0.0-beta.1",
+                "draft": true,
+                "prerelease": true,
+                "assets": [
+                    { "name": "NyaRemoteControl_9.0.0-beta.1_macos-arm64.dmg", "browser_download_url": format!("{dl}/v9.0.0-beta.1/NyaRemoteControl_9.0.0-beta.1_macos-arm64.dmg"), "size": 10 },
+                    { "name": "NyaRemoteControl_9.0.0-beta.1_macos-arm64.dmg.sha256", "browser_download_url": format!("{dl}/v9.0.0-beta.1/NyaRemoteControl_9.0.0-beta.1_macos-arm64.dmg.sha256"), "size": 10 }
+                ]
+            },
+            {
+                "tag_name": "v0.4.0-beta.2",
+                "body": "beta 2",
+                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.4.0-beta.2",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    { "name": "NyaRemoteControl_0.4.0-beta.2_macos-arm64.dmg", "browser_download_url": format!("{dl}/v0.4.0-beta.2/NyaRemoteControl_0.4.0-beta.2_macos-arm64.dmg"), "size": 10 },
+                    { "name": "NyaRemoteControl_0.4.0-beta.2_macos-arm64.dmg.sha256", "browser_download_url": format!("{dl}/v0.4.0-beta.2/NyaRemoteControl_0.4.0-beta.2_macos-arm64.dmg.sha256"), "size": 10 }
+                ]
+            },
+            {
+                "tag_name": "v0.4.0-beta.10",
+                "body": "beta 10",
+                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.4.0-beta.10",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    { "name": "NyaRemoteControl_0.4.0-beta.10_macos-arm64.dmg", "browser_download_url": format!("{dl}/v0.4.0-beta.10/NyaRemoteControl_0.4.0-beta.10_macos-arm64.dmg"), "size": 20 },
+                    { "name": "NyaRemoteControl_0.4.0-beta.10_macos-arm64.dmg.sha256", "browser_download_url": format!("{dl}/v0.4.0-beta.10/NyaRemoteControl_0.4.0-beta.10_macos-arm64.dmg.sha256"), "size": 20 }
+                ]
+            },
+            {
+                "tag_name": "v0.5.0-beta.1",
+                "body": "x86_64 only",
+                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.5.0-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    { "name": "NyaRemoteControl_0.5.0-beta.1_macos-x86_64.dmg", "browser_download_url": format!("{dl}/v0.5.0-beta.1/NyaRemoteControl_0.5.0-beta.1_macos-x86_64.dmg"), "size": 20 },
+                    { "name": "NyaRemoteControl_0.5.0-beta.1_macos-x86_64.dmg.sha256", "browser_download_url": format!("{dl}/v0.5.0-beta.1/NyaRemoteControl_0.5.0-beta.1_macos-x86_64.dmg.sha256"), "size": 20 }
+                ]
+            },
+            {
+                "tag_name": "v0.3.21",
+                "body": "stable",
+                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.3.21",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": "NyaRemoteControl_0.3.21_macos-arm64.dmg", "browser_download_url": format!("{dl}/v0.3.21/NyaRemoteControl_0.3.21_macos-arm64.dmg"), "size": 30 },
+                    { "name": "NyaRemoteControl_0.3.21_macos-arm64.dmg.sha256", "browser_download_url": format!("{dl}/v0.3.21/NyaRemoteControl_0.3.21_macos-arm64.dmg.sha256"), "size": 30 }
+                ]
+            }
+        ])
+        .to_string();
+
+        let arm = parse_latest_for_beta_and_arch(list.as_bytes(), repo, "aarch64").unwrap();
+        assert_eq!(arm.version, "0.4.0-beta.10");
+
+        let x64 = parse_latest_for_beta_and_arch(list.as_bytes(), repo, "x86_64").unwrap();
+        assert_eq!(x64.version, "0.5.0-beta.1");
+
+        // Stable rejects prerelease tag even if prerelease flag is false.
+        let pre_tag = serde_json::json!({
+            "tag_name": "v0.4.0-beta.1",
+            "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.4.0-beta.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                { "name": "NyaRemoteControl_0.4.0-beta.1_macos-arm64.dmg", "browser_download_url": format!("{dl}/v0.4.0-beta.1/NyaRemoteControl_0.4.0-beta.1_macos-arm64.dmg"), "size": 10 },
+                { "name": "NyaRemoteControl_0.4.0-beta.1_macos-arm64.dmg.sha256", "browser_download_url": format!("{dl}/v0.4.0-beta.1/NyaRemoteControl_0.4.0-beta.1_macos-arm64.dmg.sha256"), "size": 10 }
+            ]
+        })
+        .to_string();
+        assert!(parse_release_for_arch(pre_tag.as_bytes(), repo, "aarch64").is_err());
     }
 }
