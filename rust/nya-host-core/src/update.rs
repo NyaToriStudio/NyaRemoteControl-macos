@@ -1,6 +1,6 @@
 //! Self-update for macOS (`NyaRemoteControl.app` + optional `LaunchDaemon` / `LaunchAgent` host service):
 //!
-//! 1. Query GitHub Releases (`stevennight/NyaRemoteControl-macos`), compare SemVer versions,
+//! 1. Query GitHub Releases (`NyaToriStudio/NyaRemoteControl-macos`), compare SemVer versions,
 //!    and select the `.dmg` and `.dmg.sha256` (or `SHA256SUMS`) for the current CPU architecture.
 //! 2. Stream-download the `.dmg` with progress reporting and verify its SHA-256 checksum.
 //! 3. Copy `Contents/Helpers/nya-server` outside the `.app` bundle as `nya-updater` and run
@@ -34,7 +34,7 @@ use crate::install::{
 use crate::{SYSTEM_DATA_DIR, SYSTEM_LOG_DIR};
 
 /// Default GitHub repository publishing macOS `.dmg` releases.
-pub const MACOS_REPO: &str = "stevennight/NyaRemoteControl-macos";
+pub const MACOS_REPO: &str = "NyaToriStudio/NyaRemoteControl-macos";
 
 /// Release update channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2081,32 +2081,32 @@ mod tests {
 
     #[test]
     fn parses_release_assets_for_arm64_and_x86_64() {
-        let repo = "stevennight/NyaRemoteControl-macos";
+        let repo = "NyaToriStudio/NyaRemoteControl-macos";
         let json = br#"{
             "tag_name": "v0.3.6",
             "body": "- macOS silent update",
-            "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.3.6",
+            "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v0.3.6",
             "draft": false,
             "prerelease": false,
             "assets": [
                 {
                     "name": "NyaRemoteControl_0.3.6_macos-arm64.dmg",
-                    "browser_download_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/download/v0.3.6/NyaRemoteControl_0.3.6_macos-arm64.dmg",
+                    "browser_download_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/download/v0.3.6/NyaRemoteControl_0.3.6_macos-arm64.dmg",
                     "size": 12345
                 },
                 {
                     "name": "NyaRemoteControl_0.3.6_macos-arm64.dmg.sha256",
-                    "browser_download_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/download/v0.3.6/NyaRemoteControl_0.3.6_macos-arm64.dmg.sha256",
+                    "browser_download_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/download/v0.3.6/NyaRemoteControl_0.3.6_macos-arm64.dmg.sha256",
                     "size": 106
                 },
                 {
                     "name": "NyaRemoteControl_0.3.6_macos-x86_64.dmg",
-                    "browser_download_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/download/v0.3.6/NyaRemoteControl_0.3.6_macos-x86_64.dmg",
+                    "browser_download_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/download/v0.3.6/NyaRemoteControl_0.3.6_macos-x86_64.dmg",
                     "size": 23456
                 },
                 {
                     "name": "SHA256SUMS",
-                    "browser_download_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/download/v0.3.6/SHA256SUMS",
+                    "browser_download_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/download/v0.3.6/SHA256SUMS",
                     "size": 250
                 }
             ]
@@ -2127,7 +2127,7 @@ mod tests {
         // Reject untrusted download host
         let evil = br#"{
             "tag_name": "v0.3.6",
-            "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.3.6",
+            "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v0.3.6",
             "assets": [
                 {"name": "NyaRemoteControl_0.3.6_macos-arm64.dmg", "browser_download_url": "https://evil.example.com/a_macos-arm64.dmg", "size": 1},
                 {"name": "NyaRemoteControl_0.3.6_macos-arm64.dmg.sha256", "browser_download_url": "https://evil.example.com/a.sha256", "size": 1}
@@ -2469,13 +2469,13 @@ mod tests {
         assert_eq!(UpdateChannel::resolve(Some("BETA"), "0.3.21"), UpdateChannel::Beta);
         assert_eq!(UpdateChannel::parse("nightly"), None);
 
-        let repo = "stevennight/NyaRemoteControl-macos";
+        let repo = "NyaToriStudio/NyaRemoteControl-macos";
         let dl = format!("https://github.com/{repo}/releases/download");
         let list = serde_json::json!([
             {
                 "tag_name": "v9.0.0-beta.1",
                 "body": "draft",
-                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v9.0.0-beta.1",
+                "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v9.0.0-beta.1",
                 "draft": true,
                 "prerelease": true,
                 "assets": [
@@ -2486,7 +2486,7 @@ mod tests {
             {
                 "tag_name": "v0.4.0-beta.2",
                 "body": "beta 2",
-                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.4.0-beta.2",
+                "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v0.4.0-beta.2",
                 "draft": false,
                 "prerelease": true,
                 "assets": [
@@ -2497,7 +2497,7 @@ mod tests {
             {
                 "tag_name": "v0.4.0-beta.10",
                 "body": "beta 10",
-                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.4.0-beta.10",
+                "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v0.4.0-beta.10",
                 "draft": false,
                 "prerelease": true,
                 "assets": [
@@ -2508,7 +2508,7 @@ mod tests {
             {
                 "tag_name": "v0.5.0-beta.1",
                 "body": "x86_64 only",
-                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.5.0-beta.1",
+                "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v0.5.0-beta.1",
                 "draft": false,
                 "prerelease": true,
                 "assets": [
@@ -2519,7 +2519,7 @@ mod tests {
             {
                 "tag_name": "v0.3.21",
                 "body": "stable",
-                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.3.21",
+                "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v0.3.21",
                 "draft": false,
                 "prerelease": false,
                 "assets": [
@@ -2539,7 +2539,7 @@ mod tests {
         // Stable rejects prerelease tag even if prerelease flag is false.
         let pre_tag = serde_json::json!({
             "tag_name": "v0.4.0-beta.1",
-            "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.4.0-beta.1",
+            "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v0.4.0-beta.1",
             "draft": false,
             "prerelease": false,
             "assets": [

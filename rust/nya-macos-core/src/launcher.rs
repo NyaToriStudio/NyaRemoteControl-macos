@@ -896,7 +896,7 @@ mod tests {
         let release_json = json!({
             "tag_name": "v9.9.9",
             "body": "- Silent DMG update test",
-            "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v9.9.9",
+            "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v9.9.9",
             "draft": false,
             "prerelease": false,
             "assets": [
@@ -924,7 +924,7 @@ mod tests {
             {
                 "tag_name": "v10.0.0-beta.1",
                 "body": "- Beta release test",
-                "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v10.0.0-beta.1",
+                "html_url": "https://github.com/NyaToriStudio/NyaRemoteControl-macos/releases/tag/v10.0.0-beta.1",
                 "draft": false,
                 "prerelease": true,
                 "assets": [
