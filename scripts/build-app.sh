@@ -120,21 +120,35 @@ EOF
 
 SIGN_ID="${CODESIGN_IDENTITY:-}"
 if [ -z "$SIGN_ID" ]; then
-    # Prefer a stable local or Apple signing certificate so macOS TCC (Screen Recording / Accessibility)
-    # permissions survive app updates instead of being invalidated by a changing ad-hoc CDHash.
+    # Prefer Developer ID Application for distribution + notarization, then fall back to local dev certs
+    # so macOS TCC (Screen Recording / Accessibility) permissions survive app updates.
     SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
-        | awk -F'"' '/Developer ID Application|Apple Development|NyaRemoteControl/ { print $2; exit }' || true)"
+        | awk -F'"' '/Developer ID Application/ { print $2; exit }' || true)"
 fi
 if [ -z "$SIGN_ID" ]; then
-    SIGN_ID="-"
-    echo "==> 5. Ad-hoc codesigning bundle (tip: set CODESIGN_IDENTITY or create a local 'NyaRemoteControl' code-signing cert in Keychain Access so TCC permissions persist across updates)..."
-else
-    echo "==> 5. Codesigning bundle with identity: $SIGN_ID ..."
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Apple Development|NyaRemoteControl/ { print $2; exit }' || true)"
 fi
 
-codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/nya-host-daemon"
-codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/nya-server"
-codesign --force --sign "$SIGN_ID" "$AGENT_APP_DIR"
-codesign --force --sign "$SIGN_ID" "$APP_DIR"
+APP_ENTITLEMENTS="$ROOT/macos/Entitlements/NyaRemoteControl.entitlements"
+AGENT_ENTITLEMENTS="$ROOT/macos/Entitlements/NyaHostAgent.entitlements"
+
+if [ -z "$SIGN_ID" ]; then
+    SIGN_ID="-"
+    echo "==> 5. Ad-hoc codesigning bundle (tip: install a 'Developer ID Application' cert or set CODESIGN_IDENTITY)..."
+    SIGN_ARGS=(--force --sign "$SIGN_ID")
+else
+    echo "==> 5. Codesigning bundle with identity: $SIGN_ID (Hardened Runtime + timestamp)..."
+    SIGN_ARGS=(--force --options runtime --timestamp --sign "$SIGN_ID")
+fi
+
+# Sign strictly inside-out so nested binaries and helper bundles seal properly.
+codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/Helpers/nya-host-daemon"
+codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/Helpers/nya-server"
+codesign "${SIGN_ARGS[@]}" --entitlements "$AGENT_ENTITLEMENTS" "$AGENT_APP_DIR"
+codesign "${SIGN_ARGS[@]}" --entitlements "$APP_ENTITLEMENTS" "$APP_DIR"
+
+echo "==> 6. Verifying code signature..."
+codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 echo "==> Done: $APP_DIR"

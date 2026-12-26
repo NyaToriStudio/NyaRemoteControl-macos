@@ -23,5 +23,39 @@ ln -s /Applications "$STAGE/Applications"
 
 rm -f "$OUT_DIR/$DMG_NAME" "$OUT_DIR/$DMG_NAME.sha256"
 hdiutil create -volname "NyaRemoteControl" -srcfolder "$STAGE" -ov -format UDZO "$OUT_DIR/$DMG_NAME"
+
+SIGN_ID="${CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Developer ID Application/ { print $2; exit }' || true)"
+fi
+
+NOTARY_PROFILE="${NOTARY_PROFILE:-nya-notary}"
+
+if [ -n "$SIGN_ID" ]; then
+    echo "==> Signing DMG with identity: $SIGN_ID ..."
+    codesign --force --timestamp --sign "$SIGN_ID" "$OUT_DIR/$DMG_NAME"
+
+    if [ "${SKIP_NOTARIZE:-0}" != "1" ]; then
+        echo "==> Submitting DMG for Apple notarization (profile: $NOTARY_PROFILE)..."
+        NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE" --wait)
+        if [ -n "${NOTARY_KEYCHAIN:-}" ]; then
+            NOTARY_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
+        fi
+        xcrun notarytool submit "$OUT_DIR/$DMG_NAME" "${NOTARY_ARGS[@]}"
+
+        echo "==> Stapling notarization ticket to DMG (and local .app)..."
+        xcrun stapler staple "$OUT_DIR/$DMG_NAME"
+        xcrun stapler staple "$APP_DIR" || true
+
+        echo "==> Verifying Gatekeeper assessment..."
+        spctl -a -vvv -t open --context context:primary-signature "$OUT_DIR/$DMG_NAME"
+    else
+        echo "==> Skipping notarization because SKIP_NOTARIZE=1"
+    fi
+else
+    echo "==> No 'Developer ID Application' certificate found; skipping DMG signing & notarization."
+fi
+
 (cd "$OUT_DIR" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
 echo "==> Packaged: $OUT_DIR/$DMG_NAME"
