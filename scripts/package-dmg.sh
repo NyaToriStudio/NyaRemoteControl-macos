@@ -24,9 +24,16 @@ ln -s /Applications "$STAGE/Applications"
 rm -f "$OUT_DIR/$DMG_NAME" "$OUT_DIR/$DMG_NAME.sha256"
 hdiutil create -volname "NyaRemoteControl" -srcfolder "$STAGE" -ov -format UDZO "$OUT_DIR/$DMG_NAME"
 
+KEYCHAIN_ARGS=()
+FIND_ID_ARGS=()
+if [ -n "${CODESIGN_KEYCHAIN:-}" ]; then
+    KEYCHAIN_ARGS=(--keychain "$CODESIGN_KEYCHAIN")
+    FIND_ID_ARGS=("$CODESIGN_KEYCHAIN")
+fi
+
 SIGN_ID="${CODESIGN_IDENTITY:-}"
 if [ -z "$SIGN_ID" ]; then
-    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+    SIGN_ID="$(security find-identity -v -p codesigning "${FIND_ID_ARGS[@]}" 2>/dev/null \
         | awk -F'"' '/Developer ID Application/ { print $2; exit }' || true)"
 fi
 
@@ -34,7 +41,7 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-nya-notary}"
 
 if [ -n "$SIGN_ID" ]; then
     echo "==> Signing DMG with identity: $SIGN_ID ..."
-    codesign --force --timestamp --sign "$SIGN_ID" "$OUT_DIR/$DMG_NAME"
+    codesign --force --timestamp "${KEYCHAIN_ARGS[@]}" --sign "$SIGN_ID" "$OUT_DIR/$DMG_NAME"
 
     if [ "${SKIP_NOTARIZE:-0}" != "1" ]; then
         echo "==> Submitting DMG for Apple notarization (profile: $NOTARY_PROFILE)..."

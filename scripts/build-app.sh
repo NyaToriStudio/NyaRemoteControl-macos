@@ -118,15 +118,22 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+KEYCHAIN_ARGS=()
+FIND_ID_ARGS=()
+if [ -n "${CODESIGN_KEYCHAIN:-}" ]; then
+    KEYCHAIN_ARGS=(--keychain "$CODESIGN_KEYCHAIN")
+    FIND_ID_ARGS=("$CODESIGN_KEYCHAIN")
+fi
+
 SIGN_ID="${CODESIGN_IDENTITY:-}"
 if [ -z "$SIGN_ID" ]; then
     # Prefer Developer ID Application for distribution + notarization, then fall back to local dev certs
     # so macOS TCC (Screen Recording / Accessibility) permissions survive app updates.
-    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+    SIGN_ID="$(security find-identity -v -p codesigning "${FIND_ID_ARGS[@]}" 2>/dev/null \
         | awk -F'"' '/Developer ID Application/ { print $2; exit }' || true)"
 fi
 if [ -z "$SIGN_ID" ]; then
-    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+    SIGN_ID="$(security find-identity -v -p codesigning "${FIND_ID_ARGS[@]}" 2>/dev/null \
         | awk -F'"' '/Apple Development|NyaRemoteControl/ { print $2; exit }' || true)"
 fi
 
@@ -139,7 +146,7 @@ if [ -z "$SIGN_ID" ]; then
     SIGN_ARGS=(--force --sign "$SIGN_ID")
 else
     echo "==> 5. Codesigning bundle with identity: $SIGN_ID (Hardened Runtime + timestamp)..."
-    SIGN_ARGS=(--force --options runtime --timestamp --sign "$SIGN_ID")
+    SIGN_ARGS=(--force --options runtime --timestamp "${KEYCHAIN_ARGS[@]}" --sign "$SIGN_ID")
 fi
 
 # Sign strictly inside-out so nested binaries and helper bundles seal properly.

@@ -19,7 +19,7 @@ concurrency:
 jobs:
   build:
     name: Build, sign, and notarize macOS DMG (arm64)
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64]
     permissions:
       contents: read
     steps:
@@ -45,7 +45,7 @@ jobs:
       - name: Check out common
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: stevennight/NyaRemoteControl-common
+          repository: NyaToriStudio/NyaRemoteControl-common
           ref: ${{ steps.meta.outputs.common }}
           path: common
           persist-credentials: false
@@ -61,10 +61,15 @@ jobs:
         working-directory: common/web
         run: npm ci
 
-      - name: Set up Rust
+      - name: Ensure Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            rustup toolchain install stable --profile minimal --no-self-update
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version
+          cargo --version
 
       - name: Import Apple Developer ID certificate and notary credentials
         env:
@@ -81,12 +86,13 @@ jobs:
             fi
           done
 
-          KEYCHAIN_PATH="$RUNNER_TEMP/nya-signing.keychain-db"
+          KEYCHAIN_PATH="$RUNNER_TEMP/nya-signing-${GITHUB_RUN_ID}.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
-          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+          CERT_PATH="$RUNNER_TEMP/developer-id-${GITHUB_RUN_ID}.p12"
 
           printf '%s' "$APPLE_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
 
+          # Use an isolated temporary keychain so we never touch the self-hosted runner's login keychain.
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
@@ -96,8 +102,6 @@ jobs:
             -A -t cert -f pkcs12 \
             -k "$KEYCHAIN_PATH"
 
-          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
-          security default-keychain -d user -s "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
@@ -109,6 +113,7 @@ jobs:
             --password "$APPLE_APP_SPECIFIC_PASSWORD" \
             --keychain "$KEYCHAIN_PATH"
 
+          echo "CODESIGN_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
           echo "NOTARY_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
       - name: Build, sign, package, and notarize DMG
@@ -120,10 +125,10 @@ jobs:
       - name: Clean up signing keychain
         if: always()
         run: |
-          if [ -n "${NOTARY_KEYCHAIN:-}" ] && [ -f "$NOTARY_KEYCHAIN" ]; then
-            security delete-keychain "$NOTARY_KEYCHAIN" || true
+          if [ -n "${CODESIGN_KEYCHAIN:-}" ] && [ -f "$CODESIGN_KEYCHAIN" ]; then
+            security delete-keychain "$CODESIGN_KEYCHAIN" || true
           fi
-          rm -f "$RUNNER_TEMP/developer-id.p12"
+          rm -f "$RUNNER_TEMP/developer-id-${GITHUB_RUN_ID}.p12"
 
       - name: Upload release files
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
