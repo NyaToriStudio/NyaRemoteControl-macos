@@ -436,14 +436,24 @@ final class HostServiceManager {
 
     // MARK: - TCC Permissions
 
-    private func hostAgentBinaryURL() -> URL? {
-        if let helper = bundledHelperURL(name: "NyaHostAgent.app/Contents/MacOS/nya-host-agent"),
-           FileManager.default.isExecutableFile(atPath: helper.path) {
+    private func hostAgentAppURL() -> URL? {
+        if let helper = bundledHelperURL(name: "NyaHostAgent.app"),
+           FileManager.default.fileExists(atPath: helper.path) {
             return helper
         }
-        let installed = URL(fileURLWithPath: "/Applications/NyaRemoteControl.app/Contents/Helpers/NyaHostAgent.app/Contents/MacOS/nya-host-agent")
-        if FileManager.default.isExecutableFile(atPath: installed.path) {
+        let installed = URL(fileURLWithPath: "/Applications/NyaRemoteControl.app/Contents/Helpers/NyaHostAgent.app")
+        if FileManager.default.fileExists(atPath: installed.path) {
             return installed
+        }
+        return nil
+    }
+
+    private func hostAgentBinaryURL() -> URL? {
+        if let app = hostAgentAppURL() {
+            let bin = app.appendingPathComponent("Contents/MacOS/nya-host-agent")
+            if FileManager.default.isExecutableFile(atPath: bin.path) {
+                return bin
+            }
         }
         return nil
     }
@@ -491,19 +501,35 @@ final class HostServiceManager {
     }
 
     func openSystemPermissionPane(kind: String) {
-        let agentUrl = hostAgentBinaryURL()
+        let agentAppUrl = hostAgentAppURL()
+        let agentBinUrl = hostAgentBinaryURL()
         DispatchQueue.global(qos: .userInitiated).async {
-            if let agentUrl {
-                let flag: String? = {
-                    switch kind {
-                    case "screen_recording": return "--request-screen-recording"
-                    case "accessibility": return "--request-accessibility"
-                    default: return nil
+            let flag: String? = {
+                switch kind {
+                case "screen_recording": return "--request-screen-recording"
+                case "accessibility": return "--request-accessibility"
+                default: return nil
+                }
+            }()
+            if let flag {
+                // Launch NyaHostAgent.app via LaunchServices (`open -a`) so macOS TCC attributes
+                // the request to NyaHostAgent.app itself instead of inheriting NyaRemoteControl.app
+                // as the responsible process — ensuring a deleted entry reappears in System Settings.
+                var launched = false
+                if let agentAppUrl {
+                    let openProc = Process()
+                    openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                    openProc.arguments = ["-n", "-W", "-g", "-a", agentAppUrl.path, "--args", flag]
+                    openProc.standardOutput = FileHandle.nullDevice
+                    openProc.standardError = FileHandle.nullDevice
+                    if (try? openProc.run()) != nil {
+                        openProc.waitUntilExit()
+                        launched = (openProc.terminationStatus == 0)
                     }
-                }()
-                if let flag {
+                }
+                if !launched, let agentBinUrl {
                     let p = Process()
-                    p.executableURL = agentUrl
+                    p.executableURL = agentBinUrl
                     p.arguments = [flag]
                     p.standardOutput = FileHandle.nullDevice
                     p.standardError = FileHandle.nullDevice
