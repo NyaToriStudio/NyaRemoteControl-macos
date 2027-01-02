@@ -13,6 +13,7 @@ final class UpdateHudDelegate: NSObject, NSApplicationDelegate {
     private let initialTo: String
     private let iconPath: String?
     private let hudPlistPath: String?
+    private let cleanupAppPath: String?
 
     private var window: NSWindow!
     private var versionLabel: NSTextField!
@@ -24,19 +25,27 @@ final class UpdateHudDelegate: NSObject, NSApplicationDelegate {
     private var lastRawJson = ""
     private var finished = false
 
-    init(statusFilePath: String, from: String, to: String, iconPath: String?, hudPlistPath: String?) {
+    init(
+        statusFilePath: String,
+        from: String,
+        to: String,
+        iconPath: String?,
+        hudPlistPath: String?,
+        cleanupAppPath: String?
+    ) {
         self.statusFilePath = statusFilePath
         self.initialFrom = from
         self.initialTo = to
         self.iconPath = iconPath
         self.hudPlistPath = hudPlistPath
+        self.cleanupAppPath = cleanupAppPath
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildWindow()
         window.center()
-        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
 
         pollOnce()
@@ -77,7 +86,8 @@ final class UpdateHudDelegate: NSObject, NSApplicationDelegate {
 
         // App icon
         let iconView = NSImageView(frame: NSRect(x: 20, y: height - 66, width: 44, height: 44))
-        if let path = iconPath, let img = NSImage(contentsOfFile: path) {
+        let resolvedIcon = iconPath ?? Bundle.main.resourceURL?.appendingPathComponent("AppIcon.icns").path
+        if let path = resolvedIcon, let img = NSImage(contentsOfFile: path) {
             iconView.image = img
         } else if let sym = NSImage(systemSymbolName: "arrow.triangle.2.circlepath.circle.fill", accessibilityDescription: nil) {
             iconView.image = sym
@@ -186,6 +196,9 @@ final class UpdateHudDelegate: NSObject, NSApplicationDelegate {
         if let p = hudPlistPath {
             try? FileManager.default.removeItem(atPath: p)
         }
+        if let appPath = cleanupAppPath, appPath.contains("nya-update-") {
+            try? FileManager.default.removeItem(atPath: appPath)
+        }
         if let icon = iconPath, icon.contains("nya-update-") {
             try? FileManager.default.removeItem(atPath: icon)
         }
@@ -207,6 +220,7 @@ func runUpdateHudApp(arguments: [String]) {
     let to = argValue("--to") ?? ""
     let iconPath = argValue("--icon")
     let plistPath = argValue("--plist")
+    let cleanupAppPath = argValue("--cleanup-app")
 
     let app = NSApplication.shared
     let delegate = UpdateHudDelegate(
@@ -214,47 +228,80 @@ func runUpdateHudApp(arguments: [String]) {
         from: from,
         to: to,
         iconPath: iconPath,
-        hudPlistPath: plistPath
+        hudPlistPath: plistPath,
+        cleanupAppPath: cleanupAppPath
     )
     app.delegate = delegate
     app.setActivationPolicy(.accessory)
     app.run()
 }
 
-/// Copies the current `NyaRemoteControl` binary & icon outside the `.app` bundle and
-/// bootstraps an independent one-shot `gui/<uid>/com.nyaremote.updatehud` job under `launchd`
-/// so the progress HUD stays smoothly visible while the main app quits and is replaced.
+/// Stages a detached copy of the current `.app` bundle (preserving its Developer ID + Hardened Runtime
+/// `Info.plist` & `_CodeSignature` seal on Apple Silicon!) outside `/Applications` and bootstraps an
+/// independent one-shot `gui/<uid>/com.nyaremote.updatehud` job under `launchd` so the progress HUD
+/// stays smoothly visible while the main app quits and is replaced.
 func launchDetachedUpdateHud(statusFile: String, from: String, to: String) {
     guard let exePath = Bundle.main.executablePath else { return }
     let uid = geteuid()
+    let pid = ProcessInfo.processInfo.processIdentifier
     let workDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         .appendingPathComponent("nya-update-\(uid)", isDirectory: true)
     try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
-    let hudBin = workDir.appendingPathComponent("nya-update-hud-\(ProcessInfo.processInfo.processIdentifier)")
-    try? FileManager.default.removeItem(at: hudBin)
-    do {
-        try FileManager.default.copyItem(atPath: exePath, toPath: hudBin.path)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hudBin.path)
-    } catch {
-        ClientLogger.log("[UpdateHUD] Failed to stage HUD binary: \(error.localizedDescription)")
-        return
+    // Clean up any stale HUD artifacts left over from previous updates.
+    if let entries = try? FileManager.default.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil) {
+        for item in entries {
+            let name = item.lastPathComponent
+            if name.hasPrefix("nya-update-hud-") || name.hasPrefix("AppIcon-") || name.hasPrefix("NyaUpdateHud-") {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
     }
 
+    let launchExePath: String
     var stagedIconPath: String? = nil
-    if let bundledIcon = Bundle.main.resourceURL?.appendingPathComponent("AppIcon.icns"),
-       FileManager.default.fileExists(atPath: bundledIcon.path) {
-        let dstIcon = workDir.appendingPathComponent("AppIcon-\(ProcessInfo.processInfo.processIdentifier).icns")
-        try? FileManager.default.removeItem(at: dstIcon)
-        if (try? FileManager.default.copyItem(at: bundledIcon, to: dstIcon)) != nil {
-            stagedIconPath = dstIcon.path
+    var cleanupAppPath: String? = nil
+
+    if Bundle.main.bundleURL.pathExtension.lowercased() == "app" {
+        // Clone the entire signed `.app` bundle (APFS copy-on-write: < 5ms, ~0 extra disk space)
+        // so macOS AMFI / Hardened Runtime validates `Info.plist` and `_CodeSignature` cleanly.
+        let stagedApp = workDir.appendingPathComponent("NyaUpdateHud-\(pid).app", isDirectory: true)
+        try? FileManager.default.removeItem(at: stagedApp)
+        do {
+            try FileManager.default.copyItem(at: Bundle.main.bundleURL, to: stagedApp)
+        } catch {
+            ClientLogger.log("[UpdateHUD] Failed to clone .app bundle: \(error.localizedDescription)")
+            return
+        }
+        let exeName = URL(fileURLWithPath: exePath).lastPathComponent
+        launchExePath = stagedApp.appendingPathComponent("Contents/MacOS/\(exeName)").path
+        cleanupAppPath = stagedApp.path
+    } else {
+        // Development `swift run` fallback (unsigned bare executable without `.app` bundle).
+        let hudBin = workDir.appendingPathComponent("nya-update-hud-\(pid)")
+        try? FileManager.default.removeItem(at: hudBin)
+        do {
+            try FileManager.default.copyItem(atPath: exePath, toPath: hudBin.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hudBin.path)
+        } catch {
+            ClientLogger.log("[UpdateHUD] Failed to stage HUD binary: \(error.localizedDescription)")
+            return
+        }
+        launchExePath = hudBin.path
+        if let bundledIcon = Bundle.main.resourceURL?.appendingPathComponent("AppIcon.icns"),
+           FileManager.default.fileExists(atPath: bundledIcon.path) {
+            let dstIcon = workDir.appendingPathComponent("AppIcon-\(pid).icns")
+            try? FileManager.default.removeItem(at: dstIcon)
+            if (try? FileManager.default.copyItem(at: bundledIcon, to: dstIcon)) != nil {
+                stagedIconPath = dstIcon.path
+            }
         }
     }
 
     let label = "com.nyaremote.updatehud"
     let plistUrl = workDir.appendingPathComponent("\(label).plist")
     var argv: [String] = [
-        hudBin.path,
+        launchExePath,
         "--update-hud", statusFile,
         "--from", from,
         "--to", to,
@@ -262,6 +309,9 @@ func launchDetachedUpdateHud(statusFile: String, from: String, to: String) {
     ]
     if let icon = stagedIconPath {
         argv.append(contentsOf: ["--icon", icon])
+    }
+    if let appPath = cleanupAppPath {
+        argv.append(contentsOf: ["--cleanup-app", appPath])
     }
 
     func xmlEscape(_ s: String) -> String {
@@ -317,6 +367,7 @@ func launchDetachedUpdateHud(statusFile: String, from: String, to: String) {
     do {
         try boot.run()
         boot.waitUntilExit()
+        ClientLogger.log("[UpdateHUD] launchctl bootstrap status=\(boot.terminationStatus)")
     } catch {
         ClientLogger.log("[UpdateHUD] launchctl bootstrap failed: \(error.localizedDescription)")
     }
