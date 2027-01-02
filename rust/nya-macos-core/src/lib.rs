@@ -600,7 +600,27 @@ pub extern "C" fn nya_session_set_clipboard_text(session: *mut Session, utf8_tex
         return;
     }
     let text = cstr_to_string(utf8_text);
-    unsafe { (*session).shared.control(Msg::ClipboardText(pb::ClipboardText { text })) };
+    if !text.is_empty() {
+        let s = unsafe { &*session };
+        let _ = s.shared.cmds.send(NetCmd::SendTextClipboard(text));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nya_session_set_clipboard_text_bytes(
+    session: *mut Session,
+    utf8_data: *const u8,
+    utf8_len: usize,
+) {
+    if session.is_null() || utf8_data.is_null() || utf8_len == 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(utf8_data, utf8_len) };
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    if !text.is_empty() {
+        let s = unsafe { &*session };
+        let _ = s.shared.cmds.send(NetCmd::SendTextClipboard(text));
+    }
 }
 
 #[no_mangle]

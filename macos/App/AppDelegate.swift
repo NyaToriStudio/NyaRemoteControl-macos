@@ -437,7 +437,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var lastDirectAddr = ""
         var relaysVal: [[String: Any]] = []
 
-        if let reqData = try? JSONSerialization.data(withJSONObject: ["address": targetAddr]),
+        if let reqData = try? JSONSerialization.data(withJSONObject: [
+            "address": targetAddr,
+            "fingerprint": fingerprint,
+        ]),
            let reqJson = String(data: reqData, encoding: .utf8) {
             let effRaw = appClient.call(cmd: "effective_settings", argsJson: reqJson)
             if let d = effRaw.data(using: .utf8),
@@ -493,8 +496,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Only request HDR10 passthrough on true reference HDR/XDR displays.
-        let screenSupportsHdr = (NSScreen.main?.maximumReferenceExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
+        let mainScreen = NSScreen.main ?? NSScreen.screens.first
+        let screenSupportsHdr = (mainScreen?.maximumReferenceExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
         let enableHdr = wantHdrSetting && screenSupportsHdr
+        let hwDecode = settingsDict["hw_decode"] as? Bool ?? true
+        let rawMaxFps = settingsDict["max_fps"] as? Int ?? 0
+        let screenHz = mainScreen?.maximumFramesPerSecond ?? 60
+        let effectiveMaxFps = rawMaxFps > 0 ? rawMaxFps : max(60, screenHz)
+
+        let screenMetrics = RemoteSessionController.screenBackingMetrics(for: mainScreen)
+        let vdSizeMode = settingsDict["vd_size"] as? String ?? "window"
+        let vdScaleOn = settingsDict["vd_scale"] as? Bool ?? true
+        let wantFullscreen = settingsDict["fullscreen"] as? Bool ?? false
+        let initialVdDims: (UInt32, UInt32)
+        switch vdSizeMode {
+        case "fixed":
+            initialVdDims = RemoteSessionController.clampVirtualDims(
+                settingsDict["vd_width"] as? Int ?? 1920,
+                settingsDict["vd_height"] as? Int ?? 1080
+            )
+        case "screen":
+            initialVdDims = (screenMetrics.width, screenMetrics.height)
+        default: // "window"
+            if wantFullscreen {
+                initialVdDims = (screenMetrics.width, screenMetrics.height)
+            } else {
+                let backingScale = mainScreen?.backingScaleFactor ?? 2.0
+                initialVdDims = RemoteSessionController.clampVirtualDims(
+                    Int((1280.0 * backingScale).rounded()),
+                    Int((760.0 * backingScale).rounded())
+                )
+            }
+        }
+        let initialVdScalePercent: Int = vdScaleOn ? Int(screenMetrics.scalePercent) : 0
+
         let cfgObj: [String: Any] = [
             "address": targetAddr,
             "addresses": targetAddrs,
@@ -506,7 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "bitrate_kbps": settingsDict["bitrate_kbps"] as? Int ?? 0,
             "unlimited_bitrate": settingsDict["unlimited_bitrate"] as? Bool ?? false,
             "bitrate_policy": settingsDict["bitrate_policy"] as? String ?? "auto",
-            "max_fps": settingsDict["max_fps"] as? Int ?? 60,
+            "max_fps": effectiveMaxFps,
             "encoder": settingsDict["encoder"] as? String ?? "auto",
             "codec": settingsDict["codec"] as? String ?? "auto",
             "chroma": settingsDict["chroma"] as? String ?? "auto",
@@ -516,8 +551,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "vd_count": settingsDict["vd_count"] as? Int ?? 0,
             "physical_off": settingsDict["physical_off"] as? Bool ?? false,
             "block_input": settingsDict["block_input"] as? Bool ?? false,
-            "vd_width": settingsDict["vd_width"] as? Int ?? 1920,
-            "vd_height": settingsDict["vd_height"] as? Int ?? 1080,
+            "vd_width": Int(initialVdDims.0),
+            "vd_height": Int(initialVdDims.1),
+            "vd_scale_percent": initialVdScalePercent,
             "transport": settingsDict["transport"] as? String ?? "auto",
             "route_mode": settingsDict["route_mode"] as? String ?? "auto",
             "preferred_relay": settingsDict["preferred_relay"] as? String ?? "",
@@ -527,7 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "shared_folders": settingsDict["shared_folders"] as? [[String: Any]] ?? [],
             "hdr": enableHdr,
             "has_hevc": caps.hevc,
-            "has_av1": caps.av1,
+            "has_av1": caps.av1 && hwDecode,
             "has_444": caps.yuv444,
             "has_10bit": caps.tenBit && enableHdr,
         ]
@@ -608,6 +644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller.onWindowOpened = { [weak self, weak controller] winCtrl, slot in
                 guard let self, let controller else { return }
                 let existingWins = self.visibleRemoteWindows()
+                var mergedIntoTabGroup = false
                 if let newWin = winCtrl.window {
                     if self.tabbedSessions && slot == 0,
                        let anchor = existingWins.first(where: { $0 !== newWin && !$0.styleMask.contains(.fullScreen) }) {
@@ -616,13 +653,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             anchor.addTabbedWindow(newWin, ordered: .above)
                         }
                         newWin.makeKeyAndOrderFront(nil)
+                        mergedIntoTabGroup = true
                     } else {
-                        if let anchor = existingWins.last(where: { $0 !== newWin && !$0.styleMask.contains(.fullScreen) }) {
+                        if (!controller.initialFullscreen || slot != 0),
+                           let anchor = existingWins.last(where: { $0 !== newWin && !$0.styleMask.contains(.fullScreen) }) {
                             let topLeft = NSPoint(x: anchor.frame.minX, y: anchor.frame.maxY)
                             _ = newWin.cascadeTopLeft(from: topLeft)
                         }
                         winCtrl.showWindow(nil)
                         newWin.makeKeyAndOrderFront(nil)
+                    }
+                    if slot == 0 && controller.consumeInitialFullscreen() && !mergedIntoTabGroup {
+                        DispatchQueue.main.async {
+                            if !newWin.styleMask.contains(.fullScreen) {
+                                newWin.toggleFullScreen(nil)
+                            }
+                        }
                     }
                 } else {
                     winCtrl.showWindow(nil)

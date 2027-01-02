@@ -340,12 +340,39 @@ impl AppController {
                     defaults: Defaults,
                     #[serde(default)]
                     address: Option<String>,
+                    #[serde(default)]
+                    fingerprint: Option<String>,
                 }
                 let req: Req = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 let mut cfg = self.inner.cfg.lock().unwrap();
                 if let Some(addr) = req.address {
-                    if let Some(idx) = cfg.find_host_index(&addr) {
+                    let fp_opt = req
+                        .fingerprint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let idx = fp_opt
+                        .and_then(|fp| {
+                            cfg.hosts.iter().position(|h| {
+                                !h.fingerprint.is_empty() && h.fingerprint.eq_ignore_ascii_case(fp)
+                            })
+                        })
+                        .or_else(|| cfg.find_host_index(&addr));
+                    if let Some(idx) = idx {
                         cfg.hosts[idx].settings = Some(req.defaults);
+                    } else if !addr.trim().is_empty() {
+                        cfg.upsert_host(&addr, None, fp_opt);
+                        let new_idx = fp_opt
+                            .and_then(|fp| {
+                                cfg.hosts.iter().position(|h| {
+                                    !h.fingerprint.is_empty()
+                                        && h.fingerprint.eq_ignore_ascii_case(fp)
+                                })
+                            })
+                            .or_else(|| cfg.find_host_index(&addr));
+                        if let Some(i) = new_idx {
+                            cfg.hosts[i].settings = Some(req.defaults);
+                        }
                     } else {
                         return Err(format!("未找到设备：{addr}"));
                     }
@@ -532,8 +559,19 @@ impl AppController {
             }
             "effective_settings" => {
                 let addr = args.get("address").and_then(Value::as_str).unwrap_or("");
+                let req_fp = args
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let cfg = self.inner.cfg.lock().unwrap();
-                let idx = cfg.find_host_index(addr);
+                let idx = req_fp
+                    .and_then(|fp| {
+                        cfg.hosts.iter().position(|h| {
+                            !h.fingerprint.is_empty() && h.fingerprint.eq_ignore_ascii_case(fp)
+                        })
+                    })
+                    .or_else(|| cfg.find_host_index(addr));
                 let canonical_addr = idx
                     .map(|i| cfg.hosts[i].address.clone())
                     .unwrap_or_else(|| addr.trim().to_owned());

@@ -114,6 +114,11 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     private var currentCursorShapeId: UInt32 = 0
     private var currentCursorVisible: Bool = true
     private var lastCursorScaleKey: Int = 0
+    /// Strictly balanced 0/1 flag tracking whether *this* window controller currently holds
+    /// an active `NSCursor.hide()` token, preventing process-wide reference-count leaks.
+    private var localCursorHidden: Bool = false
+    private var appDidResignActiveObserver: NSObjectProtocol?
+    private var appDidBecomeActiveObserver: NSObjectProtocol?
 
     // Session & display state
     var displays: [RemoteDisplayItem] = []
@@ -155,6 +160,10 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     var onModeChanged: ((String) -> Void)?
     var onBitratePolicyChanged: ((String) -> Void)?
     var onSwapCmdCtrlChanged: ((Bool) -> Void)?
+    var onKeyboardGrabChanged: ((Bool) -> Void)?
+    var onLocalImeChanged: ((Bool) -> Void)?
+    var onToolbarHiddenChanged: ((Bool) -> Void)?
+    var onInvertScrollChanged: ((Bool) -> Void)?
     var onOpenNewWindow: ((UInt32) -> Void)?
     var onCreateVirtualAndOpenWindow: (() -> Void)?
     var onTransportChanged: ((String) -> Void)?
@@ -187,7 +196,11 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         initialSoundMuted: Bool = false,
         initialVdCount: UInt32 = 0,
         initialPhysicalOff: Bool = false,
-        initialBlockInput: Bool = false
+        initialBlockInput: Bool = false,
+        initialGrabKeyboard: Bool = false,
+        initialLocalIme: Bool = false,
+        initialToolbarHidden: Bool = false,
+        initialInvertScroll: Bool = false
     ) {
         self.slot = slot
         self.hostTitle = hostTitle
@@ -521,13 +534,16 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             transferHudView.widthAnchor.constraint(equalToConstant: 290),
         ])
 
-        // Restore persisted local UI preferences
+        // Restore persisted local UI layout & per-host input/toolbar preferences
         let defaults = UserDefaults.standard
         self.toolbarPinned = defaults.bool(forKey: "nya.toolbarPinned")
-        self.toolbarHidden = defaults.bool(forKey: "nya.toolbarHidden")
+        self.toolbarHidden = initialToolbarHidden
+        if self.toolbarHidden {
+            self.toolbarPinned = false
+        }
         self.toolbarOffsetX = CGFloat(defaults.double(forKey: "nya.toolbarOffsetX"))
-        self.invertScroll = defaults.bool(forKey: "nya.invertScroll")
-        self.localImeEnabled = defaults.bool(forKey: "nya.localImeEnabled")
+        self.invertScroll = initialInvertScroll
+        self.localImeEnabled = initialLocalIme
         self.rootView.localImeEnabled = self.localImeEnabled
 
         // In windowed mode, host toolbar controls in the native window titlebar (zero video overlap).
@@ -553,9 +569,13 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             guard let self else { return .zero }
             return self.videoView.convert(self.videoView.videoRectInBounds(), to: self.rootView)
         }
+        root.onPointerPresenceChanged = { [weak self] in
+            self?.syncLocalCursor()
+        }
         root.onMouseMove = { [weak self] pt, dx, dy in
             guard let self else { return }
             self.handleTopEdgeHover(pointInRoot: pt)
+            self.syncLocalCursor()
             guard self.controlling else { return }
             if self.relativeMouse {
                 self.session.sendMouseRel(dx: Int32(dx), dy: Int32(dy))
@@ -582,6 +602,47 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         }
         root.onFilesDropped = { [weak self] paths in
             self?.sendFilePaths(paths)
+        }
+
+        self.appDidResignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.releaseCursorAndMouseCapture()
+        }
+        self.appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncLocalCursor()
+        }
+
+        if initialGrabKeyboard {
+            applyKeyboardGrab(true, promptIfDenied: false)
+        }
+    }
+
+    deinit {
+        if let obs = appDidResignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        let wasHidden = localCursorHidden
+        let wasRel = relativeMouse
+        if wasHidden || wasRel {
+            if Thread.isMainThread {
+                if wasRel { CGAssociateMouseAndMouseCursorPosition(1) }
+                if wasHidden { NSCursor.unhide() }
+            } else {
+                DispatchQueue.main.async {
+                    if wasRel { CGAssociateMouseAndMouseCursorPosition(1) }
+                    if wasHidden { NSCursor.unhide() }
+                }
+            }
         }
     }
 
@@ -766,9 +827,14 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     }
 
     @objc private func menuToggleToolbarHidden() {
-        toolbarHidden.toggle()
-        UserDefaults.standard.set(toolbarHidden, forKey: "nya.toolbarHidden")
-        if toolbarHidden {
+        applyToolbarHidden(!toolbarHidden)
+        onToolbarHiddenChanged?(toolbarHidden)
+    }
+
+    func applyToolbarHidden(_ hidden: Bool) {
+        guard toolbarHidden != hidden else { return }
+        toolbarHidden = hidden
+        if hidden {
             toolbarPinned = false
             UserDefaults.standard.set(false, forKey: "nya.toolbarPinned")
             if isInFullscreen {
@@ -1173,6 +1239,84 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         return NSCursor(image: img, hotSpot: hot)
     }
 
+    private func setLocalCursorHidden(_ shouldHide: Bool) {
+        if shouldHide && !localCursorHidden {
+            NSCursor.hide()
+            localCursorHidden = true
+        } else if !shouldHide && localCursorHidden {
+            NSCursor.unhide()
+            localCursorHidden = false
+        }
+    }
+
+    private func isPointOverHudChrome(_ ptInRoot: NSPoint) -> Bool {
+        let overlays: [NSView] = [pillView, toolbarView, viewerBannerView, transferHudView]
+        for v in overlays where !v.isHidden && v.alphaValue > 0.01 {
+            if v.frame.insetBy(dx: -2, dy: -2).contains(ptInRoot) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isMouseInsideRemoteContent() -> Bool {
+        guard let win = window, win.isVisible else { return false }
+        let ptInWin = win.mouseLocationOutsideOfEventStream
+        let ptInRoot = rootView.convert(ptInWin, from: nil)
+        return rootView.bounds.contains(ptInRoot) && !isPointOverHudChrome(ptInRoot)
+    }
+
+    /// Reconcile macOS cursor visibility and shape with current focus, pointer position,
+    /// menu/HUD state, relative mouse lock, and remote host cursor state.
+    private func syncLocalCursor() {
+        guard let win = window, win.isVisible, win.isKeyWindow, NSApp.isActive else {
+            setLocalCursorHidden(false)
+            return
+        }
+        if relativeMouse {
+            setLocalCursorHidden(true)
+            return
+        }
+        if isMenuOpen || !isMouseInsideRemoteContent() {
+            setLocalCursorHidden(false)
+            NSCursor.arrow.set()
+            return
+        }
+        if !currentCursorVisible {
+            setLocalCursorHidden(true)
+        } else {
+            setLocalCursorHidden(false)
+            if let cur = cursorCache[currentCursorShapeId] {
+                cur.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        }
+    }
+
+    private func removeAppActivationObservers() {
+        if let obs = appDidResignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appDidResignActiveObserver = nil
+        }
+        if let obs = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appDidBecomeActiveObserver = nil
+        }
+    }
+
+    /// Unconditionally restore system cursor visibility, mouse association, and arrow shape.
+    /// Safe and idempotent across focus loss, app deactivation, session disconnect, and window close.
+    func releaseCursorAndMouseCapture() {
+        pillView.cancelDragIfNeeded()
+        if relativeMouse {
+            CGAssociateMouseAndMouseCursorPosition(1)
+            relativeMouse = false
+        }
+        setLocalCursorHidden(false)
+        NSCursor.arrow.set()
+    }
+
     private func refreshCursorScaleIfNeeded() {
         let key = currentCursorScaleKey()
         guard key != lastCursorScaleKey else { return }
@@ -1184,10 +1328,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
                 cursorCache[id] = cur
             }
         }
-        if !relativeMouse, currentCursorVisible, window?.isKeyWindow == true,
-           let cur = cursorCache[currentCursorShapeId] {
-            cur.set()
-        }
+        syncLocalCursor()
     }
 
     func updateCursorShape(id: UInt32, width: Int, height: Int, hotX: Int, hotY: Int, rgba: Data) {
@@ -1204,11 +1345,8 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             self.lastCursorScaleKey = self.currentCursorScaleKey()
             if let cur = self.buildNSCursor(from: raw) {
                 self.cursorCache[id] = cur
-                if id == self.currentCursorShapeId,
-                   self.currentCursorVisible,
-                   !self.relativeMouse,
-                   self.window?.isKeyWindow == true {
-                    cur.set()
+                if id == self.currentCursorShapeId {
+                    self.syncLocalCursor()
                 }
             }
         }
@@ -1218,15 +1356,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         DispatchQueue.main.async {
             self.currentCursorShapeId = shapeId
             self.currentCursorVisible = visible
-            guard !self.relativeMouse, self.window?.isKeyWindow == true else { return }
-            if !visible {
-                NSCursor.hide()
-                return
-            }
-            NSCursor.unhide()
-            if let cur = self.cursorCache[shapeId] {
-                cur.set()
-            }
+            self.syncLocalCursor()
         }
     }
 
@@ -1248,12 +1378,14 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         menu.delegate = self
         isMenuOpen = true
         collapseTimer?.invalidate()
+        syncLocalCursor()
         let pt = NSPoint(x: 0, y: button.bounds.height + 4)
         menu.popUp(positioning: nil, at: pt, in: button)
     }
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
+        syncLocalCursor()
         if !toolbarPinned {
             scheduleAutoCollapse(delay: 1.0)
         }
@@ -1664,10 +1796,10 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 
     // MARK: - Actions
 
-    private func currentBackingPixelSize() -> (UInt32, UInt32) {
+    func currentBackingPixelSize() -> (UInt32, UInt32) {
         let sz = videoView.convertToBacking(videoView.bounds.size)
-        let w = max(640, (UInt32(sz.width) / 2) * 2)
-        let h = max(480, (UInt32(sz.height) / 2) * 2)
+        let w = max(640, UInt32(max(0, sz.width)) & ~7)
+        let h = max(480, UInt32(max(0, sz.height)) & ~1)
         return (w, h)
     }
 
@@ -1780,28 +1912,53 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         refreshButtonStates()
     }
 
-    @objc private func toggleKeyboardGrab() {
-        if keyboardGrabbed {
+    func applyKeyboardGrab(_ enabled: Bool, promptIfDenied: Bool) {
+        if enabled {
+            guard !keyboardGrabbed || !keyboardGrabber.isActive else { return }
+            if let win = window {
+                keyboardGrabbed = keyboardGrabber.start(
+                    window: win,
+                    promptIfDenied: promptIfDenied,
+                    onHotkey: { [weak self] code in self?.handleSessionHotkey(code) ?? false },
+                    onKey: { [weak self] code, down in
+                        guard let self, self.controlling else { return }
+                        if let sc = KeyMap.macToScancode(code, swapCmdCtrl: self.swapCmdCtrl) {
+                            self.session.sendKey(scancode: sc.code, extended: sc.extended, down: down)
+                        }
+                    }
+                )
+            }
+        } else {
+            let wasActive = keyboardGrabbed || keyboardGrabber.isActive
             keyboardGrabber.stop()
             keyboardGrabbed = false
-        } else if let win = window {
-            keyboardGrabbed = keyboardGrabber.start(
-                window: win,
-                onHotkey: { [weak self] code in self?.handleSessionHotkey(code) ?? false },
-                onKey: { [weak self] code, down in
-                    guard let self, self.controlling else { return }
-                    if let sc = KeyMap.macToScancode(code, swapCmdCtrl: self.swapCmdCtrl) {
-                        self.session.sendKey(scancode: sc.code, extended: sc.extended, down: down)
-                    }
-                }
-            )
+            if wasActive {
+                session.sendReleaseAll()
+            }
+        }
+    }
+
+    func applyLocalIme(_ enabled: Bool) {
+        guard localImeEnabled != enabled else { return }
+        localImeEnabled = enabled
+        rootView.localImeEnabled = enabled
+        if !enabled {
+            rootView.resetImeSessionState()
+        }
+    }
+
+    @objc private func toggleKeyboardGrab() {
+        let wasGrabbed = keyboardGrabbed
+        applyKeyboardGrab(!wasGrabbed, promptIfDenied: true)
+        if keyboardGrabbed != wasGrabbed {
+            onKeyboardGrabChanged?(keyboardGrabbed)
         }
     }
 
     @objc private func toggleRelativeMouse() {
         relativeMouse.toggle()
         CGAssociateMouseAndMouseCursorPosition(boolean_t(relativeMouse ? 0 : 1))
-        if relativeMouse { NSCursor.hide() } else { NSCursor.unhide() }
+        syncLocalCursor()
     }
 
     @objc private func toggleSwapCmdCtrl() {
@@ -1811,16 +1968,12 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 
     @objc private func toggleInvertScroll() {
         invertScroll.toggle()
-        UserDefaults.standard.set(invertScroll, forKey: "nya.invertScroll")
+        onInvertScrollChanged?(invertScroll)
     }
 
     @objc private func toggleLocalIme() {
-        localImeEnabled.toggle()
-        UserDefaults.standard.set(localImeEnabled, forKey: "nya.localImeEnabled")
-        rootView.localImeEnabled = localImeEnabled
-        if !localImeEnabled {
-            rootView.resetImeSessionState()
-        }
+        applyLocalIme(!localImeEnabled)
+        onLocalImeChanged?(localImeEnabled)
     }
 
     @objc private func toggleStatsPanel() {
@@ -1999,22 +2152,22 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 
     func windowDidBecomeKey(_ notification: Notification) {
         onBecameKey?()
+        syncLocalCursor()
     }
 
     func windowDidResignKey(_ notification: Notification) {
         rootView.resetImeSessionState()
         session.sendReleaseAll()
+        releaseCursorAndMouseCapture()
     }
 
     func windowWillClose(_ notification: Notification) {
+        removeAppActivationObservers()
         collapseTimer?.invalidate()
         transferHideTimer?.invalidate()
+        noticeHideTimer?.invalidate()
         keyboardGrabber.stop()
-        if relativeMouse {
-            CGAssociateMouseAndMouseCursorPosition(1)
-            NSCursor.unhide()
-            relativeMouse = false
-        }
+        releaseCursorAndMouseCapture()
         if slot == 0 {
             onDisconnect?()
         } else {
@@ -2039,6 +2192,7 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
     var onKeyEvent: ((UInt16, Bool) -> Void)?
     var onTextInput: ((String) -> Void)?
     var onMouseMove: ((NSPoint, CGFloat, CGFloat) -> Void)?
+    var onPointerPresenceChanged: (() -> Void)?
     var onMouseButton: ((UInt32, Bool) -> Void)?
     var onWheel: ((Int32, Int32) -> Void)?
     var onFilesDropped: (([String]) -> Void)?
@@ -2065,6 +2219,29 @@ final class RemoteInputContainerView: NSView, NSTextInputClient {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onPointerPresenceChanged?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onPointerPresenceChanged?()
+    }
 
     func resetImeSessionState() {
         if hasMarkedText() {
@@ -2359,6 +2536,15 @@ final class DraggableTopHandleView: NSVisualEffectView {
     func cancelHover() {
         dwellTimer?.invalidate()
         dwellTimer = nil
+        cancelDragIfNeeded()
+    }
+
+    func cancelDragIfNeeded() {
+        if isDragging {
+            NSCursor.pop()
+            isDragging = false
+            didDrag = false
+        }
     }
 
     override func updateTrackingAreas() {

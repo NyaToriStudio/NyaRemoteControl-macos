@@ -13,8 +13,8 @@ use nya_proto::frame::{datagram_type, stream_type};
 use nya_proto::framing::{expect_msg, read_msg, read_varint, write_msg, write_varint};
 use nya_proto::pb::{self, control_msg::Msg, Feature};
 use nya_proto::{
-    now_us, MAX_MESSAGE_LEN, MAX_VIDEO_FRAME_LEN, MIN_PROTO_MAJOR, PROTO_MAJOR,
-    PROTO_MINOR,
+    now_us, INLINE_CLIPBOARD_TEXT_MAX, LEGACY_CLIPBOARD_TEXT_MAX, MAX_MESSAGE_LEN,
+    MAX_VIDEO_FRAME_LEN, MIN_PROTO_MAJOR, PROTO_MAJOR, PROTO_MINOR,
 };
 use nya_transport::connect::{connect_smart, ConnectPlan, TransportPref};
 use nya_transport::identity::{peer_fingerprint, Fingerprint, Identity};
@@ -47,6 +47,7 @@ fn macos_features(cfg: &StartConfig) -> Vec<u32> {
         Feature::TextInput as u32,
         Feature::TcpFiles as u32,
         Feature::ImeCaret as u32,
+        Feature::ClipboardLargeText as u32,
     ];
     if cfg.has_444 {
         f.push(Feature::Yuv444 as u32);
@@ -678,6 +679,10 @@ async fn run_once(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut bad_p2p_score: u32 = 0;
     let mut bad_udp_score: u32 = 0;
+    let mut active_clip_transfer: Option<u64> = None;
+    let clipboard_text_on = active_features.contains(&(Feature::ClipboardText as u32));
+    let clipboard_large_text_on = active_features.contains(&(Feature::ClipboardLargeText as u32));
+    let clipboard_image_on = active_features.contains(&(Feature::ClipboardImage as u32));
     let is_auto_transport = {
         let t = cfg.transport.trim().to_ascii_lowercase();
         t.is_empty() || t == "auto"
@@ -902,9 +907,72 @@ async fn run_once(
                         )
                         .await;
                     }
+                    NetCmd::SendTextClipboard(text) => {
+                        if let Some(prev_id) = active_clip_transfer.take() {
+                            file_link.cancels().cancel(prev_id);
+                            let _ = write_msg(&mut ctl_tx, &ctl(Msg::FileCancel(pb::FileCancel { transfer_id: prev_id }))).await;
+                        }
+                        if !clipboard_text_on {
+                            continue;
+                        }
+                        let len = text.len();
+                        if len <= INLINE_CLIPBOARD_TEXT_MAX
+                            || (!clipboard_large_text_on && len <= LEGACY_CLIPBOARD_TEXT_MAX)
+                        {
+                            if let Err(e) = write_msg(
+                                &mut ctl_tx,
+                                &ctl(Msg::ClipboardText(pb::ClipboardText { text })),
+                            )
+                            .await
+                            {
+                                return LoopOutcome::Dropped {
+                                    err: e.into(),
+                                    learned_fp: Some(fp_hex),
+                                    last_addr: direct_last_addr,
+                                };
+                            }
+                        } else if clipboard_large_text_on {
+                            if (len as u64) > files::MAX_TEXT_BYTES {
+                                shared.emit(json!({
+                                    "type": "notice",
+                                    "text": format!("剪贴板文本过大（{:.1} MB，上限 32 MB），未同步到远端", len as f64 / (1024.0 * 1024.0)),
+                                }));
+                            } else {
+                                let fl = file_link.clone();
+                                let tid = shared.alloc_transfer_id();
+                                active_clip_transfer = Some(tid);
+                                let bytes = text.into_bytes();
+                                tokio::spawn(async move {
+                                    let hdr = pb::FileHeader {
+                                        transfer_id: tid,
+                                        name: "clipboard.txt".into(),
+                                        size: bytes.len() as u64,
+                                        purpose: pb::FilePurpose::ClipboardText as i32,
+                                        index: 0,
+                                        count: 1,
+                                        path: String::new(),
+                                    };
+                                    let _ = fl.send_bytes(hdr, &bytes).await;
+                                });
+                            }
+                        } else {
+                            shared.emit(json!({
+                                "type": "notice",
+                                "text": "剪贴板文本超过 1 MB，被控端版本较旧暂不支持超大文本同步（升级被控端后可支持 32 MB）",
+                            }));
+                        }
+                    }
                     NetCmd::SendImage(dib) => {
+                        if let Some(prev_id) = active_clip_transfer.take() {
+                            file_link.cancels().cancel(prev_id);
+                            let _ = write_msg(&mut ctl_tx, &ctl(Msg::FileCancel(pb::FileCancel { transfer_id: prev_id }))).await;
+                        }
+                        if !clipboard_image_on {
+                            continue;
+                        }
                         let fl = file_link.clone();
                         let tid = shared.alloc_transfer_id();
+                        active_clip_transfer = Some(tid);
                         tokio::spawn(async move {
                             let hdr = pb::FileHeader {
                                 transfer_id: tid,
@@ -976,6 +1044,10 @@ async fn run_once(
                         });
                     }
                     NetCmd::OfferFiles(paths) => {
+                        if let Some(prev_id) = active_clip_transfer.take() {
+                            file_link.cancels().cancel(prev_id);
+                            let _ = write_msg(&mut ctl_tx, &ctl(Msg::FileCancel(pb::FileCancel { transfer_id: prev_id }))).await;
+                        }
                         let sh = shared.clone();
                         tokio::spawn(async move {
                             let items = tokio::task::spawn_blocking(move || files::expand(&paths))
@@ -1292,7 +1364,7 @@ async fn receive_incoming_file<R: tokio::io::AsyncRead + Unpin>(
     sh: Arc<Shared>,
     dl_dir: PathBuf,
 ) {
-    let purpose = pb::FilePurpose::try_from(hdr.purpose).unwrap_or(pb::FilePurpose::Save);
+    let purpose = pb::FilePurpose::try_from(hdr.purpose).unwrap_or(pb::FilePurpose::Unspecified);
     let flag = fl.cancels().flag(hdr.transfer_id);
     let mut crx = files::Cancellable::new(&mut reader, flag);
     match purpose {
@@ -1300,6 +1372,14 @@ async fn receive_incoming_file<R: tokio::io::AsyncRead + Unpin>(
             if let Ok(bytes) = files::receive_to_vec(&mut crx, &hdr, files::MAX_IMAGE_BYTES).await {
                 let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
                 sh.emit(json!({ "type": "clipboard_image", "dib_b64": b64 }));
+            }
+        }
+        pb::FilePurpose::ClipboardText => {
+            if let Ok(bytes) = files::receive_to_vec(&mut crx, &hdr, files::MAX_TEXT_BYTES).await {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if !text.is_empty() {
+                    sh.emit(json!({ "type": "clipboard_text", "text": text }));
+                }
             }
         }
         pb::FilePurpose::Print => {
@@ -1371,7 +1451,7 @@ async fn receive_incoming_file<R: tokio::io::AsyncRead + Unpin>(
                 }));
             }
         }
-        _ => {
+        pb::FilePurpose::Save | pb::FilePurpose::Unspecified if hdr.purpose <= 1 => {
             let mut done: u64 = 0;
             let total = hdr.size;
             let tid = hdr.transfer_id;
@@ -1429,5 +1509,6 @@ async fn receive_incoming_file<R: tokio::io::AsyncRead + Unpin>(
                 }
             }
         }
+        _ => {}
     }
 }

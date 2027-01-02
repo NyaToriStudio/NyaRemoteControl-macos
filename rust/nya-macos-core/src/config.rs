@@ -48,6 +48,12 @@ pub struct Defaults {
     pub preferred_relay: String,
     /// macOS-specific: swap Command and Control keys for this host.
     pub swap_cmd_ctrl: bool,
+    /// Forward local IME committed text directly instead of raw key scancodes.
+    pub local_ime: bool,
+    /// Hide the collapsed top toolbar handle in fullscreen (summon with Ctrl+Option+Shift+T).
+    pub hide_toolbar_handle: bool,
+    /// Invert scroll wheel direction for this host.
+    pub invert_scroll: bool,
 }
 
 impl Default for Defaults {
@@ -84,6 +90,9 @@ impl Default for Defaults {
             route_mode: "auto".into(),
             preferred_relay: String::new(),
             swap_cmd_ctrl: false,
+            local_ime: false,
+            hide_toolbar_handle: false,
+            invert_scroll: false,
         }
     }
 }

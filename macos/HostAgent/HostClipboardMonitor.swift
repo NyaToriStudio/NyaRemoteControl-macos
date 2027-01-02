@@ -33,6 +33,9 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
     private var activeOfferId: UInt64 = 0
     private var itemUrlByItem: [ObjectIdentifier: URL] = [:]
     private var offerFetchState: OfferFetchState = .idle
+    private let imageQueue = DispatchQueue(label: "com.nyaremote.host.clipboard-image", qos: .userInitiated)
+    private let genLock = NSLock()
+    private var clipboardGen: UInt64 = 0
 
     func start() {
         guard timer == nil else { return }
@@ -46,14 +49,33 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
     }
 
     func stop() {
+        _ = bumpClipboardGen()
         timer?.cancel()
         timer = nil
+    }
+
+    @discardableResult
+    private func bumpClipboardGen() -> UInt64 {
+        genLock.lock()
+        clipboardGen &+= 1
+        let g = clipboardGen
+        genLock.unlock()
+        return g
+    }
+
+    private func isCurrentClipboardGen(_ g: UInt64) -> Bool {
+        genLock.lock()
+        let ok = (clipboardGen == g)
+        genLock.unlock()
+        return ok
     }
 
     // MARK: - Apply Remote -> Local Pasteboard
 
     func applyRemoteText(_ text: String) {
+        let gen = bumpClipboardGen()
         DispatchQueue.main.async {
+            guard self.isCurrentClipboardGen(gen) else { return }
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
@@ -62,8 +84,10 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
     }
 
     func applyRemoteDibImage(_ dib: Data) {
-        guard let img = DibCodec.decodeDib(dib) else { return }
-        DispatchQueue.main.async {
+        let gen = bumpClipboardGen()
+        imageQueue.async { [weak self] in
+            guard let self, self.isCurrentClipboardGen(gen),
+                  let img = DibCodec.decodeDib(dib) else { return }
             guard let rep = NSBitmapImageRep(
                 bitmapDataPlanes: nil,
                 pixelsWide: img.width,
@@ -73,15 +97,20 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
                 hasAlpha: true,
                 isPlanar: false,
                 colorSpaceName: .deviceRGB,
+                bitmapFormat: .alphaNonpremultiplied,
                 bytesPerRow: img.width * 4,
                 bitsPerPixel: 32
             ), let dst = rep.bitmapData else { return }
             img.rgba.copyBytes(to: dst, count: img.rgba.count)
-            guard let png = rep.representation(using: .png, properties: [:]) else { return }
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setData(png, forType: .png)
-            self.lastChangeCount = pb.changeCount
+            guard let png = rep.representation(using: .png, properties: [:]),
+                  self.isCurrentClipboardGen(gen) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrentClipboardGen(gen) else { return }
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setData(png, forType: .png)
+                self.lastChangeCount = pb.changeCount
+            }
         }
     }
 
@@ -89,7 +118,9 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
     func applyRemoteFiles(_ paths: [String]) {
         let urls = paths.map { URL(fileURLWithPath: $0) as NSURL }
         guard !urls.isEmpty else { return }
+        let gen = bumpClipboardGen()
         DispatchQueue.main.async {
+            guard self.isCurrentClipboardGen(gen) else { return }
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects(urls)
@@ -223,41 +254,62 @@ final class HostClipboardMonitor: NSObject, NSPasteboardItemDataProvider {
            !urls.isEmpty {
             let paths = urls.map { $0.path }.filter { !$0.isEmpty }
             if !paths.isEmpty {
+                _ = bumpClipboardGen()
                 onLocalFiles?(paths)
                 return
             }
         }
+        if Self.prefersRasterImageOverText(types: types),
+           let rawImg = Self.readRawImageData(from: pb) {
+            enqueueLocalImageEncode(rawImg)
+            return
+        }
         if let str = pb.string(forType: .string), !str.isEmpty {
+            _ = bumpClipboardGen()
             onLocalText?(str)
             return
         }
-        if let img = NSImage(pasteboard: pb),
-           let tiff = img.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let rgba = Self.extractRgba(rep),
-           let dib = DibCodec.encodeDib(from: rgba) {
-            onLocalImageDib?(dib)
+        if let rawImg = Self.readRawImageData(from: pb) {
+            enqueueLocalImageEncode(rawImg)
         }
     }
 
-    private static func extractRgba(_ rep: NSBitmapImageRep) -> DibCodec.RgbaImage? {
-        let w = rep.pixelsWide
-        let h = rep.pixelsHigh
-        guard w > 0, h > 0, let cg = rep.cgImage else { return nil }
-        var data = Data(count: w * h * 4)
-        let ok = data.withUnsafeMutableBytes { raw -> Bool in
-            guard let ctx = CGContext(
-                data: raw.baseAddress,
-                width: w,
-                height: h,
-                bitsPerComponent: 8,
-                bytesPerRow: w * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else { return false }
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    private func enqueueLocalImageEncode(_ rawImg: Data) {
+        let gen = bumpClipboardGen()
+        imageQueue.async { [weak self] in
+            guard let self, self.isCurrentClipboardGen(gen),
+                  let rep = NSBitmapImageRep(data: rawImg),
+                  let cg = rep.cgImage,
+                  let rgba = DibCodec.extractRgba(from: cg),
+                  let dib = DibCodec.encodeDib(from: rgba),
+                  self.isCurrentClipboardGen(gen) else { return }
+            self.onLocalImageDib?(dib)
+        }
+    }
+
+    private static func prefersRasterImageOverText(types: [NSPasteboard.PasteboardType]) -> Bool {
+        guard let imgIdx = types.firstIndex(where: { $0 == .png || $0 == .tiff }) else {
+            return false
+        }
+        guard let txtIdx = types.firstIndex(where: {
+            $0 == .string
+                || $0 == .rtf
+                || $0 == .rtfd
+                || $0.rawValue == "public.utf8-plain-text"
+                || $0.rawValue == "public.utf16-external-plain-text"
+        }) else {
             return true
         }
-        return ok ? DibCodec.RgbaImage(width: w, height: h, rgba: data) : nil
+        return imgIdx < txtIdx
+    }
+
+    private static func readRawImageData(from pb: NSPasteboard) -> Data? {
+        if let png = pb.data(forType: .png), !png.isEmpty {
+            return png
+        }
+        if let tiff = pb.data(forType: .tiff), !tiff.isEmpty {
+            return tiff
+        }
+        return NSImage(pasteboard: pb)?.tiffRepresentation
     }
 }

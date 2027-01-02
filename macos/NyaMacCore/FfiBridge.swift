@@ -231,8 +231,13 @@ public final class NyaSessionClient {
     }
 
     public func setClipboardText(_ text: String) {
-        guard let h = handle else { return }
-        text.withCString { nya_session_set_clipboard_text(h, $0) }
+        guard let h = handle, !text.isEmpty else { return }
+        let utf8 = Array(text.utf8)
+        guard !utf8.isEmpty else { return }
+        utf8.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            nya_session_set_clipboard_text_bytes(h, ptr, buf.count)
+        }
     }
 
     public func setClipboardImageDib(_ data: Data) {

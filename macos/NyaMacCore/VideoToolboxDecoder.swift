@@ -30,6 +30,7 @@ public final class VideoToolboxDecoder {
         return Capabilities(hevc: hevc, av1: av1, yuv444: false, tenBit: hevc || av1)
     }
 
+    private let preferHardware: Bool
     private var session: VTDecompressionSession?
     private var formatDesc: CMVideoFormatDescription?
     private var currentCodec: UInt32 = 0
@@ -45,7 +46,9 @@ public final class VideoToolboxDecoder {
     public var onFrameDecoded: ((CVPixelBuffer, Bool) -> Void)?
     public var onError: ((String) -> Void)?
 
-    public init() {}
+    public init(preferHardware: Bool = true) {
+        self.preferHardware = preferHardware
+    }
 
     deinit {
         invalidate()
@@ -225,11 +228,11 @@ public final class VideoToolboxDecoder {
             kCVPixelBufferMetalCompatibilityKey: true,
         ]
         let decoderSpec: [CFString: Any] = [
-            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true,
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: preferHardware,
         ]
 
         var s: VTDecompressionSession?
-        let rc = VTDecompressionSessionCreate(
+        var rc = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             formatDescription: formatDesc,
             decoderSpecification: decoderSpec as CFDictionary,
@@ -237,6 +240,17 @@ public final class VideoToolboxDecoder {
             outputCallback: nil,
             decompressionSessionOut: &s
         )
+        if rc != noErr && !preferHardware {
+            // Fall back to default VideoToolbox selection if a codec lacks a software decoder.
+            rc = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                formatDescription: formatDesc,
+                decoderSpecification: nil,
+                imageBufferAttributes: attrs as CFDictionary,
+                outputCallback: nil,
+                decompressionSessionOut: &s
+            )
+        }
         guard rc == noErr, let s else {
             onError?("VTDecompressionSessionCreate failed: \(rc)")
             return

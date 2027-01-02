@@ -32,6 +32,41 @@ let img = DibCodec.RgbaImage(width: 2, height: 2, rgba: rgba)
 let dib = DibCodec.encodeDib(from: img)
 expect(dib != nil && dib!.count == 56, "DIB header + 2x2 BGRA = 56 bytes")
 expect(DibCodec.decodeDib(dib!) == img, "DIB roundtrip matches RGBA")
+
+// 2b. Win32 GDI 32-bit BI_RGB with all-zero rgbReserved alpha -> promoted to opaque 255
+do {
+    var gdiDib = dib!
+    for i in stride(from: 43, to: 56, by: 4) {
+        gdiDib[i] = 0
+    }
+    let decodedGdi = DibCodec.decodeDib(gdiDib)
+    expect(decodedGdi != nil, "GDI 32-bpp DIB decoded")
+    expect(decodedGdi!.rgba[3] == 255 && decodedGdi!.rgba[7] == 255 && decodedGdi!.rgba[11] == 255 && decodedGdi!.rgba[15] == 255,
+           "All-zero GDI 32-bpp alpha promoted to opaque 255")
+    expect(decodedGdi!.rgba[0] == 255 && decodedGdi!.rgba[1] == 0 && decodedGdi!.rgba[2] == 0,
+           "GDI 32-bpp RGB channels preserved")
+
+    // BI_BITFIELDS (compression=3) 40-byte header + 12-byte RGB masks (no alpha mask)
+    var bf = Data()
+    func putU32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { bf.append(contentsOf: $0) } }
+    func putI32(_ v: Int32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { bf.append(contentsOf: $0) } }
+    func putU16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { bf.append(contentsOf: $0) } }
+    putU32(40); putI32(1); putI32(-1); putU16(1); putU16(32); putU32(3); putU32(4)
+    putI32(0); putI32(0); putU32(0); putU32(0)
+    putU32(0x00FF_0000); putU32(0x0000_FF00); putU32(0x0000_00FF)
+    bf.append(contentsOf: [0x10, 0x20, 0x30, 0x00]) // B=0x10, G=0x20, R=0x30, X=0
+    let decodedBf = DibCodec.decodeDib(bf)
+    expect(decodedBf?.rgba == Data([0x30, 0x20, 0x10, 0xFF]), "BI_BITFIELDS 32-bpp XRGB decoded as opaque RGBA")
+
+    // Auto-downscaling in DibCodec.extractRgba when exceeding maxPixelBytes
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    if let ctx = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 64 * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+       let cg = ctx.makeImage() {
+        let downscaled = DibCodec.extractRgba(from: cg, maxPixelBytes: 16 * 16 * 4)
+        expect(downscaled != nil && downscaled!.width <= 16 && downscaled!.height <= 16,
+               "Oversized CGImage downscaled within maxPixelBytes cap")
+    }
+}
 print("PASS testDibCodecRoundTrip")
 
 // 3. Annex-B NAL split & AVCC length-prefix
@@ -335,4 +370,59 @@ do {
     print("PASS testAudioJitterBufferFfi: pulled=\(pulled), limited=\(String(format: "%.4f", outL[0]))")
 }
 
-print("All 9 Swift NyaMacCore tests passed.")
+// 10. Per-host settings persistence via NyaAppClient FFI + VideoToolboxDecoder(preferHardware: false)
+do {
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("nya-swift-settings-\(ProcessInfo.processInfo.processIdentifier)")
+    try? FileManager.default.removeItem(at: tmpDir)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let app = NyaAppClient(dataDir: tmpDir.path, decodeSummary: "Apple VideoToolbox")
+    let fp = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    _ = app.call(
+        cmd: "record_connected",
+        argsJson: #"{"address":"10.0.1.5:47100","server_name":"OfficePC","fingerprint":"\#(fp)"}"#
+    )
+
+    let effRaw = app.call(
+        cmd: "effective_settings",
+        argsJson: #"{"address":"10.0.1.5:47100","fingerprint":"\#(fp)"}"#
+    )
+    let effRoot = try JSONSerialization.jsonObject(with: Data(effRaw.utf8)) as! [String: Any]
+    let effData = effRoot["data"] as! [String: Any]
+    var settings = effData["settings"] as! [String: Any]
+    expect(settings["grab_keyboard"] as? Bool == true, "Default grab_keyboard should be true")
+    expect(settings["local_ime"] as? Bool == false, "Default local_ime should be false")
+
+    settings["grab_keyboard"] = false
+    settings["mic"] = true
+    settings["local_ime"] = true
+    settings["hide_toolbar_handle"] = true
+    settings["invert_scroll"] = true
+
+    let saveReq = try JSONSerialization.data(withJSONObject: [
+        "address": "10.0.1.99:47100",
+        "fingerprint": fp,
+        "defaults": settings,
+    ])
+    _ = app.call(cmd: "save_defaults", argsJson: String(data: saveReq, encoding: .utf8)!)
+
+    let effRaw2 = app.call(
+        cmd: "effective_settings",
+        argsJson: #"{"address":"10.0.1.5:47100"}"#
+    )
+    let effRoot2 = try JSONSerialization.jsonObject(with: Data(effRaw2.utf8)) as! [String: Any]
+    let settings2 = (effRoot2["data"] as! [String: Any])["settings"] as! [String: Any]
+    expect(settings2["grab_keyboard"] as? Bool == false, "Persisted grab_keyboard should be false")
+    expect(settings2["mic"] as? Bool == true, "Persisted mic should be true")
+    expect(settings2["local_ime"] as? Bool == true, "Persisted local_ime should be true")
+    expect(settings2["hide_toolbar_handle"] as? Bool == true, "Persisted hide_toolbar_handle should be true")
+    expect(settings2["invert_scroll"] as? Bool == true, "Persisted invert_scroll should be true")
+
+    let swDec = VideoToolboxDecoder(preferHardware: false)
+    swDec.invalidate()
+    print("PASS testPerHostSettingsFfiAndSoftwareDecoderInit")
+}
+
+print("All 10 Swift NyaMacCore tests passed.")

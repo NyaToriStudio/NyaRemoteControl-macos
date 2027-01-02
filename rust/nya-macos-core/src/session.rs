@@ -127,6 +127,7 @@ pub enum NetCmd {
         fps: u32,
     },
     Mic(Vec<u8>),
+    SendTextClipboard(String),
     SendImage(Vec<u8>),
     SendFiles(Vec<PathBuf>),
     OfferFiles(Vec<PathBuf>),

@@ -17,12 +17,15 @@ final class KeyboardGrabber {
 
     func start(
         window: NSWindow,
+        promptIfDenied: Bool = true,
         onHotkey: @escaping (UInt16) -> Bool,
         onKey: @escaping (UInt16, Bool) -> Void
     ) -> Bool {
         stop()
         guard AXIsProcessTrusted() else {
-            promptAccessibilityPermission()
+            if promptIfDenied {
+                promptAccessibilityPermission()
+            }
             return false
         }
 

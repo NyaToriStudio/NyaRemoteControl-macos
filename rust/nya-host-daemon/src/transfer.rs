@@ -153,7 +153,7 @@ pub async fn receive_incoming_file<R: AsyncRead + Unpin>(
     agent_uid: u32,
     agent_downloads: String,
 ) {
-    let purpose = pb::FilePurpose::try_from(hdr.purpose).unwrap_or(pb::FilePurpose::Save);
+    let purpose = pb::FilePurpose::try_from(hdr.purpose).unwrap_or(pb::FilePurpose::Unspecified);
     let cancel_flag = file_link.cancels().flag(hdr.transfer_id);
     let mut crx = files::Cancellable::new(&mut reader, cancel_flag);
 
@@ -162,6 +162,13 @@ pub async fn receive_incoming_file<R: AsyncRead + Unpin>(
             if let Ok(dib) = files::receive_to_vec(&mut crx, &hdr, files::MAX_IMAGE_BYTES).await {
                 if let Some(tx) = agent_tx {
                     let _ = tx.send((agent_tag::SET_CLIPBOARD_IMAGE_DIB, dib));
+                }
+            }
+        }
+        pb::FilePurpose::ClipboardText => {
+            if let Ok(bytes) = files::receive_to_vec(&mut crx, &hdr, files::MAX_TEXT_BYTES).await {
+                if let Some(tx) = agent_tx {
+                    let _ = tx.send((agent_tag::SET_CLIPBOARD_TEXT, bytes));
                 }
             }
         }
@@ -207,7 +214,7 @@ pub async fn receive_incoming_file<R: AsyncRead + Unpin>(
                 }
             }
         }
-        _ => {
+        pb::FilePurpose::Save | pb::FilePurpose::Unspecified if hdr.purpose <= 1 => {
             // FilePurpose::Save (drag & drop / Send File to Host -> ~/Downloads/NyaRemoteControl)
             let dl_dir = TransferHub::downloads_target_dir(&agent_downloads);
             let is_tree = !hdr.path.is_empty() && (hdr.path.contains('/') || hdr.path.contains('\\'));
@@ -277,6 +284,7 @@ pub async fn receive_incoming_file<R: AsyncRead + Unpin>(
                 }
             }
         }
+        _ => {}
     }
 }
 

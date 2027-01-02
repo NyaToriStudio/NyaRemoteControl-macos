@@ -36,9 +36,21 @@ final class RemoteSessionController {
     private var activeRelayServer: String = ""
     private var soundMuted: Bool
     private var micEnabled: Bool = false
+    private var wantAutoMic: Bool
+    private var grabKeyboard: Bool
+    private var localIme: Bool
+    private var hideToolbarHandle: Bool
+    private var invertScroll: Bool
+    private let hwDecode: Bool
+    let initialFullscreen: Bool
+    private var didConsumeInitialFullscreen: Bool = false
     private var vdCount: UInt32
     private var physicalOff: Bool
     private var blockInput: Bool
+    private let vdSize: String
+    private let vdScale: Bool
+    private let fixedVdWidth: UInt32
+    private let fixedVdHeight: UInt32
     private var displays: [RemoteDisplayItem] = []
     private var virtualDisplayAvailable: Bool = false
     private var micDevice: String = ""
@@ -110,9 +122,20 @@ final class RemoteSessionController {
         self.preferredRelay = settingsDict["preferred_relay"] as? String ?? ""
         self.availableRelays = availableRelays
         self.soundMuted = !(settingsDict["audio"] as? Bool ?? true)
+        self.wantAutoMic = settingsDict["mic"] as? Bool ?? false
+        self.grabKeyboard = settingsDict["grab_keyboard"] as? Bool ?? true
+        self.localIme = settingsDict["local_ime"] as? Bool ?? false
+        self.hideToolbarHandle = settingsDict["hide_toolbar_handle"] as? Bool ?? false
+        self.invertScroll = settingsDict["invert_scroll"] as? Bool ?? false
+        self.hwDecode = settingsDict["hw_decode"] as? Bool ?? true
+        self.initialFullscreen = settingsDict["fullscreen"] as? Bool ?? false
         self.vdCount = UInt32(settingsDict["vd_count"] as? Int ?? 0)
         self.physicalOff = settingsDict["physical_off"] as? Bool ?? false
         self.blockInput = settingsDict["block_input"] as? Bool ?? false
+        self.vdSize = settingsDict["vd_size"] as? String ?? "window"
+        self.vdScale = settingsDict["vd_scale"] as? Bool ?? true
+        self.fixedVdWidth = UInt32(max(640, settingsDict["vd_width"] as? Int ?? 1920))
+        self.fixedVdHeight = UInt32(max(480, settingsDict["vd_height"] as? Int ?? 1080))
         self.sharedFolders = settingsDict["shared_folders"] as? [[String: Any]] ?? []
 
         self.session = try NyaSessionClient(dataDir: dataDir, configJson: configJson)
@@ -175,12 +198,85 @@ final class RemoteSessionController {
         clipboard?.setActiveTarget(active)
     }
 
+    func consumeInitialFullscreen() -> Bool {
+        guard initialFullscreen, !didConsumeInitialFullscreen else { return false }
+        didConsumeInitialFullscreen = true
+        return true
+    }
+
+    static func clampVirtualDims(_ w: Int, _ h: Int) -> (UInt32, UInt32) {
+        let cw = max(640, min(7680, w)) & ~7
+        let ch = max(480, min(4320, h)) & ~1
+        return (UInt32(max(640, cw)), UInt32(max(480, ch)))
+    }
+
+    static func screenBackingMetrics(for screen: NSScreen?) -> (width: UInt32, height: UInt32, scalePercent: UInt32) {
+        let scr = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let scale = scr?.backingScaleFactor ?? 2.0
+        let rawW = Int(((scr?.frame.width ?? 1920.0) * scale).rounded())
+        let rawH = Int(((scr?.frame.height ?? 1080.0) * scale).rounded())
+        let (w, h) = clampVirtualDims(rawW, rawH)
+        let pct = UInt32(max(100, min(400, Int((scale * 100.0).rounded()))))
+        return (w, h, pct)
+    }
+
+    private func effectiveVirtualScreenMetrics(
+        for winCtrl: RemoteDisplayWindowController?,
+        windowBackingSize: (UInt32, UInt32)? = nil
+    ) -> (width: UInt32, height: UInt32, scalePercent: UInt32) {
+        let screen = winCtrl?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let screenMetrics = Self.screenBackingMetrics(for: screen)
+        let scalePct: UInt32 = vdScale ? screenMetrics.scalePercent : 0
+        switch vdSize {
+        case "fixed":
+            let (w, h) = Self.clampVirtualDims(Int(fixedVdWidth), Int(fixedVdHeight))
+            return (w, h, scalePct)
+        case "screen":
+            return (screenMetrics.width, screenMetrics.height, scalePct)
+        default: // "window"
+            if winCtrl?.window?.styleMask.contains(.fullScreen) == true {
+                return (screenMetrics.width, screenMetrics.height, scalePct)
+            }
+            if let (bw, bh) = windowBackingSize, bw >= 640, bh >= 480 {
+                let (w, h) = Self.clampVirtualDims(Int(bw), Int(bh))
+                return (w, h, scalePct)
+            }
+            if let winCtrl {
+                let (bw, bh) = winCtrl.currentBackingPixelSize()
+                let (w, h) = Self.clampVirtualDims(Int(bw), Int(bh))
+                return (w, h, scalePct)
+            }
+            return (screenMetrics.width, screenMetrics.height, scalePct)
+        }
+    }
+
     func disableMicrophone() {
+        wantAutoMic = false
         guard micEnabled else { return }
         micEnabled = false
         audioEngine?.stopMicrophone()
         for (_, w) in displayWindows {
             w.updateMicEnabled(false)
+        }
+    }
+
+    private func setMicrophoneEnabled(_ enabled: Bool, persist: Bool) {
+        micEnabled = enabled
+        wantAutoMic = enabled
+        for (_, w) in displayWindows {
+            w.updateMicEnabled(enabled)
+        }
+        if enabled {
+            onMicWillEnable?(id)
+            let sess = session
+            audioEngine?.startMicrophone { opus, tsUs in
+                sess.sendMicOpus(opus, tsUs: tsUs)
+            }
+        } else {
+            audioEngine?.stopMicrophone()
+        }
+        if persist {
+            persistHostSettings(["mic": enabled])
         }
     }
 
@@ -237,10 +333,18 @@ final class RemoteSessionController {
 
         let currentWindows = displayWindows
         displayWindows.removeAll()
-        for (_, w) in currentWindows {
-            w.onDisconnect = nil
-            w.onSecondaryWindowClosed = nil
-            w.close()
+        let closeWindows = {
+            for (_, w) in currentWindows {
+                w.onDisconnect = nil
+                w.onSecondaryWindowClosed = nil
+                w.releaseCursorAndMouseCapture()
+                w.close()
+            }
+        }
+        if Thread.isMainThread {
+            closeWindows()
+        } else {
+            DispatchQueue.main.sync(execute: closeWindows)
         }
 
         if notifyCoordinator {
@@ -322,7 +426,11 @@ final class RemoteSessionController {
             initialSoundMuted: soundMuted,
             initialVdCount: vdCount,
             initialPhysicalOff: physicalOff,
-            initialBlockInput: blockInput
+            initialBlockInput: blockInput,
+            initialGrabKeyboard: grabKeyboard,
+            initialLocalIme: localIme,
+            initialToolbarHidden: hideToolbarHandle,
+            initialInvertScroll: invertScroll
         )
         win.updateSessionInfo(
             displays: displays,
@@ -389,24 +497,39 @@ final class RemoteSessionController {
             for (_, w) in self.displayWindows { w.swapCmdCtrl = swap }
             self.persistHostSettings(["swap_cmd_ctrl": swap])
         }
+        win.onKeyboardGrabChanged = { [weak self] grabbed in
+            guard let self else { return }
+            self.grabKeyboard = grabbed
+            for (_, w) in self.displayWindows {
+                w.applyKeyboardGrab(grabbed, promptIfDenied: false)
+            }
+            self.persistHostSettings(["grab_keyboard": grabbed])
+        }
+        win.onLocalImeChanged = { [weak self] enabled in
+            guard let self else { return }
+            self.localIme = enabled
+            for (_, w) in self.displayWindows { w.applyLocalIme(enabled) }
+            self.persistHostSettings(["local_ime": enabled])
+        }
+        win.onToolbarHiddenChanged = { [weak self] hidden in
+            guard let self else { return }
+            self.hideToolbarHandle = hidden
+            for (_, w) in self.displayWindows { w.applyToolbarHidden(hidden) }
+            self.persistHostSettings(["hide_toolbar_handle": hidden])
+        }
+        win.onInvertScrollChanged = { [weak self] inverted in
+            guard let self else { return }
+            self.invertScroll = inverted
+            for (_, w) in self.displayWindows { w.invertScroll = inverted }
+            self.persistHostSettings(["invert_scroll": inverted])
+        }
         win.onPrimaryDisplaySwitched = { [weak self] displayId in
             self?.persistHostSettings(["display": Int(displayId)])
         }
         win.onMicToggle = { [weak self] enabled in
-            guard let self else { return }
-            self.micEnabled = enabled
-            for (_, w) in self.displayWindows { w.updateMicEnabled(enabled) }
-            if enabled {
-                self.onMicWillEnable?(self.id)
-                let sess = self.session
-                self.audioEngine?.startMicrophone { opus, tsUs in
-                    sess.sendMicOpus(opus, tsUs: tsUs)
-                }
-            } else {
-                self.audioEngine?.stopMicrophone()
-            }
+            self?.setMicrophoneEnabled(enabled, persist: true)
         }
-        win.onDisplaySetupChanged = { [weak self] vdCount, physicalOff, blockInput, vdW, vdH in
+        win.onDisplaySetupChanged = { [weak self, weak win] vdCount, physicalOff, blockInput, vdW, vdH in
             guard let self else { return }
             self.vdCount = vdCount
             self.physicalOff = physicalOff && vdCount > 0
@@ -414,23 +537,36 @@ final class RemoteSessionController {
             for (_, w) in self.displayWindows {
                 w.updateDisplaySetupState(vdCount: self.vdCount, physicalOff: self.physicalOff, blockInput: self.blockInput)
             }
-            self.session.setDisplaySetup(
-                vdCount: self.vdCount,
-                physicalOff: self.physicalOff,
-                blockInput: self.blockInput,
-                vdWidth: vdW,
-                vdHeight: vdH
-            )
-            var patch: [String: Any] = [
+            if self.vdCount == 0 && !self.blockInput && vdW == 0 && vdH == 0 {
+                self.lastSentVirtualSize = (0, 0)
+                self.session.setDisplaySetup(
+                    vdCount: 0,
+                    physicalOff: false,
+                    blockInput: false,
+                    vdWidth: 0,
+                    vdHeight: 0,
+                    scalePercent: 0
+                )
+            } else {
+                let m = self.effectiveVirtualScreenMetrics(
+                    for: win ?? self.displayWindows[0],
+                    windowBackingSize: (vdW > 0 && vdH > 0) ? (vdW, vdH) : nil
+                )
+                self.lastSentVirtualSize = (m.width, m.height)
+                self.session.setDisplaySetup(
+                    vdCount: self.vdCount,
+                    physicalOff: self.physicalOff,
+                    blockInput: self.blockInput,
+                    vdWidth: m.width,
+                    vdHeight: m.height,
+                    scalePercent: m.scalePercent
+                )
+            }
+            self.persistHostSettings([
                 "vd_count": Int(self.vdCount),
                 "physical_off": self.physicalOff,
                 "block_input": self.blockInput,
-            ]
-            if vdW > 0 && vdH > 0 {
-                patch["vd_width"] = Int(vdW)
-                patch["vd_height"] = Int(vdH)
-            }
-            self.persistHostSettings(patch)
+            ])
         }
         win.onOpenNewWindow = { [weak self] displayId in
             guard let self else { return }
@@ -439,19 +575,22 @@ final class RemoteSessionController {
             self.openDisplayWindow(slot: nextSlot)
             self.session.switchDisplay(slot: nextSlot, displayId: displayId)
         }
-        win.onCreateVirtualAndOpenWindow = { [weak self] in
+        win.onCreateVirtualAndOpenWindow = { [weak self, weak win] in
             guard let self, self.vdCount < 4 else { return }
             self.vdCount += 1
             self.pendingOpenNewVirtualWindow = true
             for (_, w) in self.displayWindows {
                 w.updateDisplaySetupState(vdCount: self.vdCount, physicalOff: self.physicalOff, blockInput: self.blockInput)
             }
+            let m = self.effectiveVirtualScreenMetrics(for: win ?? self.displayWindows[0])
+            self.lastSentVirtualSize = (m.width, m.height)
             self.session.setDisplaySetup(
                 vdCount: self.vdCount,
                 physicalOff: self.physicalOff,
                 blockInput: self.blockInput,
-                vdWidth: 1920,
-                vdHeight: 1080
+                vdWidth: m.width,
+                vdHeight: m.height,
+                scalePercent: m.scalePercent
             )
             self.persistHostSettings(["vd_count": Int(self.vdCount)])
         }
@@ -488,25 +627,32 @@ final class RemoteSessionController {
         }
         if slot == 0 {
             win.onWindowBackingSizeChanged = { [weak self] w, h in
-                guard let self, self.vdCount > 0 else { return }
+                guard let self, self.vdCount > 0, self.vdSize == "window" else { return }
                 guard w >= 640, h >= 480 else { return }
-                if self.lastSentVirtualSize == (w, h) { return }
+                let (cw, ch) = Self.clampVirtualDims(Int(w), Int(h))
+                if self.lastSentVirtualSize == (cw, ch) { return }
                 self.virtualResizeTimer?.invalidate()
                 self.virtualResizeTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
-                    guard let self, !self.isStopped, self.vdCount > 0 else { return }
-                    self.lastSentVirtualSize = (w, h)
+                    guard let self, !self.isStopped, self.vdCount > 0, self.vdSize == "window" else { return }
+                    let m = self.effectiveVirtualScreenMetrics(
+                        for: self.displayWindows[0],
+                        windowBackingSize: (cw, ch)
+                    )
+                    if self.lastSentVirtualSize == (m.width, m.height) { return }
+                    self.lastSentVirtualSize = (m.width, m.height)
                     self.session.setDisplaySetup(
                         vdCount: self.vdCount,
                         physicalOff: self.physicalOff,
                         blockInput: self.blockInput,
-                        vdWidth: w,
-                        vdHeight: h
+                        vdWidth: m.width,
+                        vdHeight: m.height,
+                        scalePercent: m.scalePercent
                     )
                 }
             }
         }
 
-        let dec = VideoToolboxDecoder()
+        let dec = VideoToolboxDecoder(preferHardware: hwDecode)
         var loggedFirstDecode = false
         let hostLabel = self.title
         dec.onError = { msg in
@@ -538,6 +684,10 @@ final class RemoteSessionController {
         }
 
         onWindowOpened?(win, slot)
+        if slot == 0, vdCount > 0, vdSize == "window" {
+            let (bw, bh) = win.currentBackingPixelSize()
+            win.onWindowBackingSizeChanged?(bw, bh)
+        }
         session.requestKeyframe(slot: slot)
     }
 
@@ -658,6 +808,13 @@ final class RemoteSessionController {
                 for (_, w) in displayWindows {
                     w.updateSessionInfo(displays: items, virtualDisplayAvailable: vdAvail, micDevice: micDev)
                 }
+            } else {
+                for (_, w) in displayWindows {
+                    w.updateSessionInfo(displays: self.displays, virtualDisplayAvailable: vdAvail, micDevice: micDev)
+                }
+            }
+            if self.wantAutoMic && !self.micEnabled && !micDev.isEmpty {
+                self.setMicrophoneEnabled(true, persist: false)
             }
 
         case "display_changed":
@@ -789,6 +946,14 @@ final class RemoteSessionController {
                 onNotice?(ok ? "ok" : "error", ok ? "[\(title)] 已发送文件：\(name)" : "[\(title)] 发送失败：\(name)")
             }
 
+        case "notice":
+            if let text = ev["text"] as? String, !text.isEmpty {
+                for (_, w) in displayWindows {
+                    w.showNotice(text)
+                }
+                onNotice?("info", "[\(title)] \(text)")
+            }
+
         case "gamepad_rumble":
             let idx = UInt32(ev["index"] as? Int ?? 0)
             let large = UInt32(ev["large_motor"] as? Int ?? 0)
@@ -851,12 +1016,13 @@ final class RemoteSessionController {
 
     private func persistHostSettings(_ patch: [String: Any]) {
         let addrKey = canonicalAddress.isEmpty ? targetAddress : canonicalAddress
-        guard !addrKey.isEmpty else { return }
+        guard !addrKey.isEmpty || !fingerprint.isEmpty else { return }
         for (k, v) in patch {
             hostSettings[k] = v
         }
         let reqObj: [String: Any] = [
             "address": addrKey,
+            "fingerprint": fingerprint,
             "defaults": hostSettings,
         ]
         guard let reqData = try? JSONSerialization.data(withJSONObject: reqObj),

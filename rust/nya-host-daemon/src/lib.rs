@@ -29,7 +29,10 @@ use nya_proto::frame::{datagram_type, stream_type, VideoFrameHeader};
 use nya_proto::framing::{expect_msg, read_msg, read_varint, write_msg, write_varint};
 use nya_proto::negotiate::{negotiate, LocalVersion};
 use nya_proto::pb::{self, control_msg::Msg, cursor_msg, input_msg::Ev};
-use nya_proto::{now_us, MAX_MESSAGE_LEN, PROTO_MAJOR, PROTO_MINOR};
+use nya_proto::{
+    now_us, INLINE_CLIPBOARD_TEXT_MAX, LEGACY_CLIPBOARD_TEXT_MAX, MAX_MESSAGE_LEN,
+    PROTO_MAJOR, PROTO_MINOR,
+};
 use nya_transport::identity::{peer_fingerprint, Identity};
 use nya_transport::pairing::{self, PairingKey, Transcript};
 use nya_transport::relay_host::{HostRelayAgent, HostRelaySettings};
@@ -72,6 +75,7 @@ struct ActiveClient {
     since_unix: u64,
     controlling: bool,
     multi_client_capable: bool,
+    large_text_capable: bool,
     ctl_tx: mpsc::UnboundedSender<pb::ControlMsg>,
     file_link: Arc<files::FileLink>,
     kick_tx: mpsc::UnboundedSender<String>,
@@ -803,9 +807,30 @@ async fn handle_agent_connection(state: Arc<Mutex<DaemonState>>, stream: UnixStr
                 if let Ok(text) = String::from_utf8(buf) {
                     let st = state.lock().await;
                     if let Some(op) = st.operator() {
-                        let _ = op.ctl_tx.send(pb::ControlMsg {
-                            msg: Some(Msg::ClipboardText(pb::ClipboardText { text })),
-                        });
+                        let len = text.len();
+                        if len <= INLINE_CLIPBOARD_TEXT_MAX
+                            || (!op.large_text_capable && len <= LEGACY_CLIPBOARD_TEXT_MAX)
+                        {
+                            let _ = op.ctl_tx.send(pb::ControlMsg {
+                                msg: Some(Msg::ClipboardText(pb::ClipboardText { text })),
+                            });
+                        } else if op.large_text_capable && (len as u64) <= files::MAX_TEXT_BYTES {
+                            let fl = op.file_link.clone();
+                            let tid = rand::random::<u64>();
+                            let bytes = text.into_bytes();
+                            tokio::spawn(async move {
+                                let hdr = pb::FileHeader {
+                                    transfer_id: tid,
+                                    name: "clipboard.txt".into(),
+                                    size: bytes.len() as u64,
+                                    purpose: pb::FilePurpose::ClipboardText as i32,
+                                    index: 0,
+                                    count: 1,
+                                    path: String::new(),
+                                };
+                                let _ = fl.send_bytes(hdr, &bytes).await;
+                            });
+                        }
                     }
                 }
             }
@@ -1107,6 +1132,7 @@ async fn handle_quic_client(
     let local_cursor_cap = neg.features.contains(&(pb::Feature::LocalCursor as u32));
     let ime_caret_cap = neg.features.contains(&(pb::Feature::ImeCaret as u32));
     let tcp_files_cap = neg.features.contains(&(pb::Feature::TcpFiles as u32));
+    let large_text_cap = neg.features.contains(&(pb::Feature::ClipboardLargeText as u32));
 
     let file_link = Arc::new(files::FileLink::new(conn.clone()));
 
@@ -1125,6 +1151,7 @@ async fn handle_quic_client(
             since_unix: now_us() / 1_000_000,
             controlling,
             multi_client_capable: multi_client_cap,
+            large_text_capable: large_text_cap,
             ctl_tx: ctl_out_tx.clone(),
             file_link: file_link.clone(),
             kick_tx,
