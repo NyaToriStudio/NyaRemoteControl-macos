@@ -10,11 +10,12 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use nya_proto::frame::{datagram_type, stream_type};
-use nya_proto::framing::{expect_msg, read_msg, read_varint, write_msg, write_varint};
+use nya_proto::framing::{encode_msg, expect_msg, read_msg, read_varint, write_msg, write_varint};
 use nya_proto::pb::{self, control_msg::Msg, Feature};
 use nya_proto::{
-    now_us, INLINE_CLIPBOARD_TEXT_MAX, LEGACY_CLIPBOARD_TEXT_MAX, MAX_MESSAGE_LEN,
+    now_us, stream_priority, INLINE_CLIPBOARD_TEXT_MAX, LEGACY_CLIPBOARD_TEXT_MAX, MAX_MESSAGE_LEN,
     MAX_VIDEO_FRAME_LEN, MIN_PROTO_MAJOR, PROTO_MAJOR, PROTO_MINOR,
+    RELAY_LEGACY_CLIPBOARD_TEXT_MAX,
 };
 use nya_transport::connect::{connect_smart, ConnectPlan, TransportPref};
 use nya_transport::identity::{peer_fingerprint, Fingerprint, Identity};
@@ -144,6 +145,7 @@ enum LoopOutcome {
         last_addr: Option<String>,
         prefer_tcp_reason: Option<String>,
         fallback_relay_reason: Option<String>,
+        keep_relay: bool,
     },
     Dropped { err: anyhow::Error, learned_fp: Option<String>, last_addr: Option<String> },
     Fatal(anyhow::Error),
@@ -189,6 +191,7 @@ pub async fn run(
                 last_addr,
                 prefer_tcp_reason,
                 fallback_relay_reason,
+                keep_relay,
             } => {
                 if let Some(fp) = learned_fp {
                     cfg.fingerprint = fp;
@@ -206,6 +209,9 @@ pub async fn run(
                 } else if let Some(why) = prefer_tcp_reason {
                     prefer_tcp_until = Some(std::time::Instant::now() + tcp_hold);
                     tcp_hold = (tcp_hold * 2).min(Duration::from_secs(3600));
+                    if keep_relay {
+                        avoid_p2p_until = Some(std::time::Instant::now() + p2p_hold);
+                    }
                     ever_connected = true;
                     attempt = 0;
                     shared.emit(json!({ "type": "reconnecting", "attempt": 1, "reason": format!("{why}，正在改用 TCP") }));
@@ -360,6 +366,7 @@ async fn run_once(
         Ok(p) => p,
         Err(e) => return LoopOutcome::Fatal(anyhow!("打开控制流失败：{e}")),
     };
+    let _ = ctl_tx.set_priority(stream_priority::CONTROL);
     let offered = macos_features(cfg);
     let hello = pb::Hello {
         proto_major: PROTO_MAJOR,
@@ -533,11 +540,12 @@ async fn run_once(
             return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: direct_last_addr };
         }
     };
+    let _ = input_tx.set_priority(stream_priority::INPUT);
     if let Err(e) = write_varint(&mut input_tx, stream_type::INPUT).await {
         return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: direct_last_addr };
     }
 
-    let file_link = Arc::new(files::FileLink::new(conn.clone()));
+    let file_link = Arc::new(files::FileLink::with_path(conn.clone(), path_kind.clone()));
     let downloads_dir = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
@@ -719,6 +727,7 @@ async fn run_once(
                                                 last_addr: direct_last_addr,
                                                 prefer_tcp_reason: None,
                                                 fallback_relay_reason: Some(format!("P2P 跨网丢包较高（{loss_pct:.0}%）")),
+                                                keep_relay: true,
                                             };
                                         }
                                     } else if is_auto_transport {
@@ -737,6 +746,7 @@ async fn run_once(
                                                 last_addr: direct_last_addr,
                                                 prefer_tcp_reason: Some(format!("UDP 丢包严重（{loss_pct:.0}%）")),
                                                 fallback_relay_reason: None,
+                                                keep_relay: path_kind.is_relayed(),
                                             };
                                         }
                                     }
@@ -747,8 +757,12 @@ async fn run_once(
                     }
                     Ok(None) => return LoopOutcome::UserQuit,
                     Err(e) => {
+                        let why = conn
+                            .close_reason()
+                            .map(|r| format!("{e} ({r})"))
+                            .unwrap_or_else(|| format!("{e}"));
                         return LoopOutcome::Dropped {
-                            err: anyhow!("控制流断开：{e}"),
+                            err: anyhow!("控制流断开：{why}"),
                             learned_fp: Some(fp_hex),
                             last_addr: direct_last_addr,
                         };
@@ -821,6 +835,7 @@ async fn run_once(
                                 last_addr: direct_last_addr,
                                 prefer_tcp_reason: None,
                                 fallback_relay_reason: None,
+                                keep_relay: false,
                             };
                         }
                     }
@@ -834,6 +849,7 @@ async fn run_once(
                                 last_addr: direct_last_addr,
                                 prefer_tcp_reason: None,
                                 fallback_relay_reason: None,
+                                keep_relay: false,
                             };
                         }
                     }
@@ -916,9 +932,7 @@ async fn run_once(
                             continue;
                         }
                         let len = text.len();
-                        if len <= INLINE_CLIPBOARD_TEXT_MAX
-                            || (!clipboard_large_text_on && len <= LEGACY_CLIPBOARD_TEXT_MAX)
-                        {
+                        if len <= INLINE_CLIPBOARD_TEXT_MAX {
                             if let Err(e) = write_msg(
                                 &mut ctl_tx,
                                 &ctl(Msg::ClipboardText(pb::ClipboardText { text })),
@@ -956,10 +970,31 @@ async fn run_once(
                                 });
                             }
                         } else {
-                            shared.emit(json!({
-                                "type": "notice",
-                                "text": "剪贴板文本超过 1 MB，被控端版本较旧暂不支持超大文本同步（升级被控端后可支持 32 MB）",
-                            }));
+                            let legacy_max = if path_kind.is_relayed() {
+                                RELAY_LEGACY_CLIPBOARD_TEXT_MAX
+                            } else {
+                                LEGACY_CLIPBOARD_TEXT_MAX
+                            };
+                            if len <= legacy_max {
+                                let encoded = encode_msg(&ctl(Msg::ClipboardText(pb::ClipboardText { text })));
+                                if let Err(e) = files::write_paced_stream(&conn, &path_kind, &mut ctl_tx, &encoded).await {
+                                    return LoopOutcome::Dropped {
+                                        err: e,
+                                        learned_fp: Some(fp_hex),
+                                        last_addr: direct_last_addr,
+                                    };
+                                }
+                            } else {
+                                let msg = if path_kind.is_relayed() {
+                                    "剪贴板文本超过 256 KB，当前中继连接下旧版被控端暂不支持更大文本同步（升级被控端后可支持 32 MB）"
+                                } else {
+                                    "剪贴板文本超过 1 MB，被控端版本较旧暂不支持超大文本同步（升级被控端后可支持 32 MB）"
+                                };
+                                shared.emit(json!({
+                                    "type": "notice",
+                                    "text": msg,
+                                }));
+                            }
                         }
                     }
                     NetCmd::SendImage(dib) => {

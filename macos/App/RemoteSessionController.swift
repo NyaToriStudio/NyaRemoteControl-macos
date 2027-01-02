@@ -757,6 +757,7 @@ final class RemoteSessionController {
 
             onPhaseEvent?(["phase": "idle"])
             onConnectedChanged?()
+            ClientLogger.log("[Session host=\(title)] connected via \(pathLabel)")
 
             if displayWindows[0] == nil {
                 openDisplayWindow(slot: 0)
@@ -776,6 +777,7 @@ final class RemoteSessionController {
         case "reconnecting":
             let attempt = ev["attempt"] as? Int ?? 1
             let reason = ev["reason"] as? String ?? ""
+            ClientLogger.log("[Session host=\(title)] reconnecting (#\(attempt)): \(reason)")
             for (_, w) in displayWindows {
                 w.updateReconnectBanner(attempt: attempt, reason: reason)
             }
@@ -1004,6 +1006,7 @@ final class RemoteSessionController {
                 onPhaseEvent?(["phase": "idle"])
             }
             if let reason = ev["reason"] as? String, !reason.isEmpty {
+                ClientLogger.log("[Session host=\(title)] disconnected: \(reason)")
                 let prefix = title.isEmpty ? "" : "[\(title)] "
                 onNotice?("error", "\(prefix)\(reason)")
             }

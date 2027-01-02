@@ -650,6 +650,7 @@ fn quic_loopback_large_clipboard_text_and_legacy_guard() {
     // Part A: Peer with Feature::ClipboardLargeText streams >2 MiB both ways.
     let expected_c2s = large_c2s.clone();
     let to_send_s2c = large_s2c.clone();
+    let (c2s_done_tx, c2s_done_rx) = tokio::sync::oneshot::channel();
     let (addr, server_handle) = rt.block_on(async {
         let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), &server_id).unwrap();
         let addr = ep.local_addr().unwrap();
@@ -737,9 +738,13 @@ fn quic_loopback_large_clipboard_text_and_legacy_guard() {
                         .await
                         .unwrap();
                     assert_eq!(String::from_utf8(got).unwrap(), expected_c2s);
+                    let _ = c2s_done_tx.send(());
                     break;
                 }
             }
+
+            // Keep `conn` alive until the client finishes receiving `to_send_s2c` and stops.
+            while let Ok(Some(_)) = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN).await {}
         });
         (addr, h)
     });
@@ -767,8 +772,14 @@ fn quic_loopback_large_clipboard_text_and_legacy_guard() {
         }
     }
     assert!(got_large_s2c, "client did not receive >2 MiB clipboard_text from host");
-    rt.block_on(server_handle).unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), c2s_done_rx)
+            .await
+            .expect("host timed out receiving >2 MiB c2s clipboard_text")
+            .unwrap();
+    });
     session.stop();
+    rt.block_on(server_handle).unwrap();
 
     // Part B: Legacy host WITHOUT Feature::ClipboardLargeText stays connected when >1 MiB is copied.
     let dir_legacy = std::env::temp_dir().join(format!("nya-mac-legacytext-{}", std::process::id()));

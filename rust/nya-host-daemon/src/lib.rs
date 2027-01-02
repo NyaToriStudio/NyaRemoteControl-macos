@@ -26,12 +26,12 @@ use nya_host_core::update::{
 };
 use nya_host_core::{agent_tag, HostConfig, PairedClient, PairedStore, RecentEvent};
 use nya_proto::frame::{datagram_type, stream_type, VideoFrameHeader};
-use nya_proto::framing::{expect_msg, read_msg, read_varint, write_msg, write_varint};
+use nya_proto::framing::{encode_msg, expect_msg, read_msg, read_varint, write_msg, write_varint};
 use nya_proto::negotiate::{negotiate, LocalVersion};
 use nya_proto::pb::{self, control_msg::Msg, cursor_msg, input_msg::Ev};
 use nya_proto::{
-    now_us, INLINE_CLIPBOARD_TEXT_MAX, LEGACY_CLIPBOARD_TEXT_MAX, MAX_MESSAGE_LEN,
-    PROTO_MAJOR, PROTO_MINOR,
+    now_us, stream_priority, INLINE_CLIPBOARD_TEXT_MAX, LEGACY_CLIPBOARD_TEXT_MAX, MAX_MESSAGE_LEN,
+    PROTO_MAJOR, PROTO_MINOR, RELAY_LEGACY_CLIPBOARD_TEXT_MAX,
 };
 use nya_transport::identity::{peer_fingerprint, Identity};
 use nya_transport::pairing::{self, PairingKey, Transcript};
@@ -808,8 +808,13 @@ async fn handle_agent_connection(state: Arc<Mutex<DaemonState>>, stream: UnixStr
                     let st = state.lock().await;
                     if let Some(op) = st.operator() {
                         let len = text.len();
+                        let legacy_max = if op.file_link.path().is_relayed() {
+                            RELAY_LEGACY_CLIPBOARD_TEXT_MAX
+                        } else {
+                            LEGACY_CLIPBOARD_TEXT_MAX
+                        };
                         if len <= INLINE_CLIPBOARD_TEXT_MAX
-                            || (!op.large_text_capable && len <= LEGACY_CLIPBOARD_TEXT_MAX)
+                            || (!op.large_text_capable && len <= legacy_max)
                         {
                             let _ = op.ctl_tx.send(pb::ControlMsg {
                                 msg: Some(Msg::ClipboardText(pb::ClipboardText { text })),
@@ -987,6 +992,7 @@ async fn handle_quic_client(
         return Ok(());
     };
     let (mut ctl_send, mut ctl_rx) = conn.accept_bi().await?;
+    let _ = ctl_send.set_priority(stream_priority::CONTROL);
     let hello: pb::Hello = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await?;
 
     let local_ver = LocalVersion::current();
@@ -1118,9 +1124,21 @@ async fn handle_quic_client(
 
     // Dedicated writer task for outgoing ControlMsgs on `ctl_send`.
     let (ctl_out_tx, mut ctl_out_rx) = mpsc::unbounded_channel::<pb::ControlMsg>();
+    let conn_ctl = conn.clone();
+    let path_ctl = path_kind.clone();
     let ctl_writer = tokio::spawn(async move {
         while let Some(m) = ctl_out_rx.recv().await {
-            if write_msg(&mut ctl_send, &m).await.is_err() {
+            let needs_pacing = matches!(
+                &m.msg,
+                Some(Msg::ClipboardText(ct)) if ct.text.len() > INLINE_CLIPBOARD_TEXT_MAX
+            );
+            let res = if needs_pacing {
+                let encoded = encode_msg(&m);
+                files::write_paced_stream(&conn_ctl, &path_ctl, &mut ctl_send, &encoded).await
+            } else {
+                write_msg(&mut ctl_send, &m).await.map_err(Into::into)
+            };
+            if res.is_err() {
                 break;
             }
         }
@@ -1134,7 +1152,7 @@ async fn handle_quic_client(
     let tcp_files_cap = neg.features.contains(&(pb::Feature::TcpFiles as u32));
     let large_text_cap = neg.features.contains(&(pb::Feature::ClipboardLargeText as u32));
 
-    let file_link = Arc::new(files::FileLink::new(conn.clone()));
+    let file_link = Arc::new(files::FileLink::with_path(conn.clone(), path_kind.clone()));
 
     let (kick_tx, mut kick_rx) = mpsc::unbounded_channel::<String>();
     let (conn_id, displays, gpus, video_rx, mut audio_rx, mut cursor_rx, cached_shapes, cached_cstate, cached_carets, file_expect, transfer_hub) = {
@@ -1626,7 +1644,7 @@ async fn handle_quic_client(
                         let video_handle = tokio::spawn(async move {
                             let mut uni_stream = if !use_datagram {
                                 let Ok(mut vtx) = conn_v.open_uni().await else { return };
-                                let _ = vtx.set_priority(1);
+                                let _ = vtx.set_priority(stream_priority::VIDEO);
                                 if write_varint(&mut vtx, stream_type::VIDEO).await.is_err() { return; }
                                 if write_varint(&mut vtx, stream_id).await.is_err() { return; }
                                 if multi_stream_cap && write_varint(&mut vtx, slot as u64).await.is_err() { return; }
