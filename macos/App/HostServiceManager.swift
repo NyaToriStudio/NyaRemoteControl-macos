@@ -21,6 +21,9 @@ final class HostServiceManager {
     var onJobFinished: ((String, Bool) -> Void)?
     var onInstallProgress: ((Any) -> Void)?
     var onNeedPermissionsOnboarding: (() -> Void)?
+    /// Supplies the client's current `(relays, discoveryKey)` from `client.toml` so the local host
+    /// daemon automatically stays in sync without manual re-entry or Touch ID prompts.
+    var clientRelaysProvider: (() -> (relays: [[String: Any]], discoveryKey: String))?
 
     var isElevated: Bool {
         stateLock.lock()
@@ -241,12 +244,27 @@ final class HostServiceManager {
                 self.stateLock.lock()
                 self._isElevated = true
                 self.stateLock.unlock()
+                if let cur = self.clientRelaysProvider?(), (!cur.relays.isEmpty || !cur.discoveryKey.isEmpty) {
+                    _ = self.syncClientRelaysNow(relays: cur.relays, discoveryKey: cur.discoveryKey, force: false)
+                }
                 if !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() {
                     DispatchQueue.main.async {
                         self.onNeedPermissionsOnboarding?()
                     }
                 }
                 return msg
+            }
+
+        case "sync_client_relays":
+            // Permitted without Touch ID / UI unlock so editing client relays or launching the app
+            // keeps the local host daemon's relay settings synchronized automatically.
+            let relays = args["relays"] as? [[String: Any]]
+            let dk = args["discovery_key"] as? String
+            let force = args["force"] as? Bool ?? false
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let res = self.syncClientRelaysNow(relays: relays, discoveryKey: dk, force: force)
+                completion(res)
             }
 
         default:
@@ -275,7 +293,13 @@ final class HostServiceManager {
             }
             runBusyJob(label: label, completion: completion) { [weak self] in
                 guard let self else { throw Self.err("已释放") }
-                return try self.runPrivilegedNyaServer(subcommandArgs: [cliArg])
+                let msg = try self.runPrivilegedNyaServer(subcommandArgs: [cliArg])
+                if ["install", "start", "restart"].contains(cliArg),
+                   let cur = self.clientRelaysProvider?(),
+                   (!cur.relays.isEmpty || !cur.discoveryKey.isEmpty) {
+                    _ = self.syncClientRelaysNow(relays: cur.relays, discoveryKey: cur.discoveryKey, force: false)
+                }
+                return msg
             }
 
         case "reset_code", "pair_reset":
@@ -287,7 +311,16 @@ final class HostServiceManager {
             }
 
         case "set_config", "save_config":
-            switch daemonClient.send(cmd: "set_config", args: args) {
+            var mergedArgs = args
+            if var cfg = mergedArgs["config"] as? [String: Any] {
+                cfg["sync_client_relays"] = true
+                if let cur = clientRelaysProvider?(), (!cur.relays.isEmpty || !cur.discoveryKey.isEmpty) {
+                    cfg["relays"] = cur.relays
+                    cfg["discovery_key"] = cur.discoveryKey
+                }
+                mergedArgs["config"] = cfg
+            }
+            switch daemonClient.send(cmd: "set_config", args: mergedArgs) {
             case .success(let val):
                 let msg = (val as? [String: Any])?["message"] as? String ?? "设置已保存并立即生效"
                 completion(.success(msg))
@@ -331,6 +364,29 @@ final class HostServiceManager {
         default:
             completion(daemonClient.send(cmd: cmd, args: args))
         }
+    }
+
+    @discardableResult
+    func syncClientRelaysNow(
+        relays: [[String: Any]]? = nil,
+        discoveryKey: String? = nil,
+        force: Bool = false
+    ) -> Result<Any, Error> {
+        let fallback = clientRelaysProvider?()
+        let r = relays ?? fallback?.relays ?? []
+        let dk = (discoveryKey ?? fallback?.discoveryKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let res = daemonClient.send(
+            cmd: "sync_client_relays",
+            args: [
+                "relays": r,
+                "discovery_key": dk,
+                "force": force,
+            ]
+        )
+        if case .success = res {
+            onSnapshotChanged?()
+        }
+        return res
     }
 
     // MARK: - Background Jobs & Privileged Execution

@@ -47,7 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.launcher = WebUiWindowController(appClient: appClient, webRoot: webRoot)
         startAppEventLoop()
 
-        // Sync initial close_to_tray, tabbed_sessions & check_updates settings from client.toml
+        self.hostService.clientRelaysProvider = { [weak self] in
+            self?.currentClientRelays() ?? ([], "")
+        }
+
+        // Sync initial close_to_tray, tabbed_sessions, check_updates & local host relays from client.toml
         let initRaw = appClient.call(cmd: "state", argsJson: "null")
         if let sd = initRaw.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
@@ -56,6 +60,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.tabbedSessions = st["tabbed_sessions"] as? Bool ?? false
             if st["check_updates"] as? Bool ?? true {
                 _ = appClient.call(cmd: "update_check", argsJson: #"{"silent":true}"#)
+            }
+            let initRelays = st["relays"] as? [[String: Any]] ?? []
+            let initDkey = (st["discovery_key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !initRelays.isEmpty || !initDkey.isEmpty {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    _ = self?.hostService.syncClientRelaysNow(relays: initRelays, discoveryKey: initDkey, force: false)
+                }
             }
         }
 
@@ -247,6 +258,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launcher.showWindow(nil)
         launcher.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func currentClientRelays() -> (relays: [[String: Any]], discoveryKey: String) {
+        let raw = appClient.call(cmd: "state", argsJson: "null")
+        guard let sd = raw.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
+              let st = root["data"] as? [String: Any] else {
+            return ([], "")
+        }
+        let relays = st["relays"] as? [[String: Any]] ?? []
+        let dk = (st["discovery_key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (relays, dk)
     }
 
     private func pushHostSnapshotIfChanged(force: Bool) {

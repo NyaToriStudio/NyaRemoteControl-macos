@@ -139,9 +139,49 @@ fn client_connects_to_host_daemon_and_receives_agent_video() {
         (running, agent_task)
     });
 
-    // Verify control socket `status` returns inline QR `<svg` and `status_public` works!
+    // Verify control socket `status` returns inline QR `<svg`, `status_public` exposes
+    // `sync_client_relays`, and `sync_client_relays` works automatically + with `force: true`!
     let ctl_path = ctl_sock.to_string_lossy().into_owned();
-    let full_status = send_control_to(&ctl_path, "status", &mut json!({})).unwrap();
+    let pub_st = send_control_to(&ctl_path, "status_public", &mut json!({})).unwrap();
+    assert_eq!(pub_st["sync_client_relays"], true);
+
+    let sync_res = send_control_to(
+        &ctl_path,
+        "sync_client_relays",
+        &mut json!({
+            "relays": [{ "server": "127.0.0.1:47199", "token": "tok-sync", "enabled": false }],
+            "discovery_key": "shared-group-key",
+        }),
+    )
+    .unwrap();
+    assert_eq!(sync_res["synced"], true);
+    assert_eq!(sync_res["changed"], true);
+
+    let mut full_status = send_control_to(&ctl_path, "status", &mut json!({})).unwrap();
+    assert_eq!(full_status["config"]["discovery_key"], "shared-group-key");
+    assert_eq!(full_status["config"]["relays"][0]["server"], "127.0.0.1:47199");
+
+    // Even if an older `server.toml` had `sync_client_relays = false`, `sync_client_relays`
+    // automatically heals back to unified shared mode (`sync_client_relays = true`) and syncs!
+    let mut legacy_cfg = full_status["config"].clone();
+    legacy_cfg["sync_client_relays"] = json!(false);
+    legacy_cfg["relays"] = json!([]);
+    send_control_to(&ctl_path, "set_config", &mut json!({ "config": legacy_cfg })).unwrap();
+    let synced2 = send_control_to(
+        &ctl_path,
+        "sync_client_relays",
+        &mut json!({
+            "relays": [{ "server": "127.0.0.1:47198", "token": "tok-2", "enabled": false }],
+            "discovery_key": "key-2",
+        }),
+    )
+    .unwrap();
+    assert_eq!(synced2["synced"], true);
+    full_status = send_control_to(&ctl_path, "status", &mut json!({})).unwrap();
+    assert_eq!(full_status["config"]["sync_client_relays"], true);
+    assert_eq!(full_status["config"]["relays"][0]["server"], "127.0.0.1:47198");
+    assert_eq!(full_status["config"]["discovery_key"], "key-2");
+
     let qr = full_status
         .get("invite")
         .and_then(|i| i.get("qr"))

@@ -272,6 +272,7 @@ impl DaemonState {
             "viewers": viewers,
             "recent": recent,
             "relay_status": relay_status,
+            "sync_client_relays": self.cfg.sync_client_relays,
             "update": self.update_info,
         })
     }
@@ -2281,7 +2282,8 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
         "set_config" => {
             if let Some(c) = req.get("config") {
                 match serde_json::from_value::<HostConfig>(c.clone()) {
-                    Ok(new_cfg) => {
+                    Ok(mut new_cfg) => {
+                        new_cfg.sync_client_relays = true;
                         if let Err(e) = new_cfg.validate() {
                             return json!({ "ok": false, "error": e.to_string() });
                         }
@@ -2334,15 +2336,27 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
             json!({ "ok": false, "error": "缺少 config 参数" })
         }
         "sync_client_relays" => {
-            if st.cfg.sync_client_relays {
-                if let Some(r_val) = req.get("relays") {
-                    if let Ok(relays) = serde_json::from_value::<Vec<nya_transport::RelayNodeConfig>>(r_val.clone()) {
+            // Client and local host share one unified relay & discovery configuration on the same machine.
+            let mut changed = !st.cfg.sync_client_relays;
+            st.cfg.sync_client_relays = true;
+            if let Some(r_val) = req.get("relays") {
+                if let Ok(relays) =
+                    serde_json::from_value::<Vec<nya_transport::RelayNodeConfig>>(r_val.clone())
+                {
+                    if st.cfg.relays != relays {
                         st.cfg.relays = relays;
+                        changed = true;
                     }
                 }
-                if let Some(dk) = req.get("discovery_key").and_then(Value::as_str) {
-                    st.cfg.discovery_key = dk.trim().to_owned();
+            }
+            if let Some(dk) = req.get("discovery_key").and_then(Value::as_str) {
+                let dk = dk.trim().to_owned();
+                if st.cfg.discovery_key != dk {
+                    st.cfg.discovery_key = dk;
+                    changed = true;
                 }
+            }
+            if changed {
                 let _ = st.cfg.save(&st.data_dir);
                 if let Some(agent) = &st.relay_agent {
                     let port = st
@@ -2359,8 +2373,16 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
                         transport: nya_transport::RelayTransport::parse(&st.cfg.relay_transport),
                     });
                 }
+                st.push_event("service", "已同步本机客户端的中继与设备发现配置");
             }
-            json!({ "ok": true, "data": "synced" })
+            json!({
+                "ok": true,
+                "data": {
+                    "synced": true,
+                    "changed": changed,
+                    "sync_client_relays": true,
+                }
+            })
         }
         _ => json!({ "ok": false, "error": format!("未知命令: {cmd}") }),
     }

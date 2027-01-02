@@ -303,6 +303,21 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
                     self.onHostCommand?("sync_client_relays", argsDict) { _ in }
                 }
             }
+        case "sync_relays_to_host":
+            var argsDict = (args as? [String: Any]) ?? [:]
+            argsDict["force"] = true
+            guard let onHost = self.onHostCommand else {
+                reply(id: id, ok: false, error: "本机被控端桥接未就绪")
+                return
+            }
+            onHost("sync_client_relays", argsDict) { [weak self] res in
+                switch res {
+                case .success:
+                    self?.reply(id: id, ok: true, data: "已同步至本机被控服务，并设为自动跟随客户端中继配置")
+                case .failure(let err):
+                    self?.reply(id: id, ok: false, error: err.localizedDescription)
+                }
+            }
         default:
             forwardToAppClient(id: id, cmd: cmd, args: args)
         }
